@@ -141,6 +141,35 @@ vtkNew<vtkActor2D> Visualizer::buildStepText(StepIndex step,
     return stepLineTextActor;
 }
 
+vtkNew<vtkActor2D> Visualizer::buildTimeText(int stepFontSize,
+                                             vtkSmartPointer<vtkTextMapper> timeLineTextMapper,
+                                             vtkActor2D* stepLineTextActor,
+                                             vtkSmartPointer<vtkRenderer> renderer)
+{
+    auto textProp = timeLineTextMapper->GetTextProperty();
+    textProp->SetFontSize(timeFontSize(stepFontSize));
+    textProp->SetFontFamilyToArial();
+    textProp->BoldOn();
+    textProp->ItalicOff();
+    textProp->ShadowOff();
+    textProp->SetVerticalJustificationToTop(); // the text hangs below its position, the step text stands above it
+
+    const QColor textColorFromSettings = ColorSettings::instance().textColor();
+    textProp->SetColor(toVtkColor(textColorFromSettings).GetData());
+
+    constexpr double gapInPixelsUnderStepText = 6.0;
+
+    vtkNew<vtkActor2D> timeLineTextActor;
+    timeLineTextActor->SetMapper(timeLineTextMapper);
+    // Offset (in pixels) from the position of the step text, so the line stays under it whatever the window size is
+    auto position = timeLineTextActor->GetPositionCoordinate();
+    position->SetCoordinateSystemToDisplay();
+    position->SetReferenceCoordinate(stepLineTextActor->GetPositionCoordinate());
+    position->SetValue(0.0, -gapInPixelsUnderStepText);
+    renderer->AddViewProp(timeLineTextActor);
+    return timeLineTextActor;
+}
+
 void Visualizer::drawFlatSceneBackground(int nRows, int nCols, vtkSmartPointer<vtkRenderer> renderer, vtkSmartPointer<vtkActor> backgroundActor)
 {
     drawFlatSceneBackground(nRows, nCols, renderer, backgroundActor, 0.0);
@@ -209,7 +238,8 @@ vtkSmartPointer<vtkPolyData> Visualizer::create3DVolumeGridLinePolyData(
     int nCols,
     int nSlices,
     int nNodeZ,
-    const std::vector<Line>& lines)
+    const std::vector<Line>& lines,
+    int zGapPlanes)
 {
     vtkNew<vtkPoints> points;
     vtkNew<vtkCellArray> cellLines;
@@ -226,7 +256,10 @@ vtkSmartPointer<vtkPolyData> Visualizer::create3DVolumeGridLinePolyData(
 
     const double maxX = std::max(0, nCols - 1);
     const double maxY = std::max(0, nRows - 1);
-    const double maxZ = std::max(0, nSlices - 1);
+    // With a Z spacing the volume is taller than the number of its data planes
+    const int gapPlanes = VolumeZSpacing::clampGap(zGapPlanes);
+    const double maxZ = std::max<double>(
+        0.0, static_cast<double>(VolumeZSpacing::drawnPlaneCount(static_cast<std::size_t>(std::max(nSlices, 0)), gapPlanes)) - 1.0);
 
     for (const auto& line : lines)
     {
@@ -247,8 +280,10 @@ vtkSmartPointer<vtkPolyData> Visualizer::create3DVolumeGridLinePolyData(
     // represented by Line, so derive their regular slice boundaries here.
     for (int nodeZ = 1; nodeZ < nNodeZ; ++nodeZ)
     {
+        // The partition starts at data plane `firstPlane`; with a Z spacing draw it in the middle of the gap before that plane
+        const int firstPlane = nodeZ * nSlices / nNodeZ;
         const double z = std::clamp(
-            static_cast<double>(nodeZ * nSlices) / nNodeZ,
+            static_cast<double>(VolumeZSpacing::drawnPlaneIndex(static_cast<std::size_t>(firstPlane), gapPlanes)) - gapPlanes / 2.0,
             0.0,
             maxZ);
         addSegment(0.0, 0.0, z, maxX, 0.0, z);
@@ -269,13 +304,14 @@ void Visualizer::drawGridLinesFor3DVolume(int nRows,
                                           int nNodeZ,
                                           const std::vector<Line>& lines,
                                           vtkSmartPointer<vtkRenderer> renderer,
-                                          vtkSmartPointer<vtkActor> gridLinesActor)
+                                          vtkSmartPointer<vtkActor> gridLinesActor,
+                                          int zGapPlanes)
 {
     if (!renderer || !gridLinesActor)
         return;
 
     vtkNew<vtkPolyDataMapper> mapper;
-    mapper->SetInputData(create3DVolumeGridLinePolyData(nRows, nCols, nSlices, nNodeZ, lines));
+    mapper->SetInputData(create3DVolumeGridLinePolyData(nRows, nCols, nSlices, nNodeZ, lines, zGapPlanes));
     gridLinesActor->SetMapper(mapper);
     gridLinesActor->GetProperty()->SetLineWidth(1.25);
     gridLinesActor->GetProperty()->SetOpacity(0.8);
@@ -288,7 +324,8 @@ void Visualizer::refreshGridLinesFor3DVolume(int nRows,
                                              int nSlices,
                                              int nNodeZ,
                                              const std::vector<Line>& lines,
-                                             vtkSmartPointer<vtkActor> gridLinesActor)
+                                             vtkSmartPointer<vtkActor> gridLinesActor,
+                                             int zGapPlanes)
 {
     if (!gridLinesActor)
         return;
@@ -297,7 +334,7 @@ void Visualizer::refreshGridLinesFor3DVolume(int nRows,
     if (!mapper)
         return;
 
-    mapper->SetInputData(create3DVolumeGridLinePolyData(nRows, nCols, nSlices, nNodeZ, lines));
+    mapper->SetInputData(create3DVolumeGridLinePolyData(nRows, nCols, nSlices, nNodeZ, lines, zGapPlanes));
     mapper->Update();
     applyGridColorTo3DGridLinesActor(gridLinesActor);
 }

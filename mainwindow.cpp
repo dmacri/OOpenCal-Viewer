@@ -5,6 +5,8 @@
 #include <algorithm>
 #include <cmath>
 #include <map>
+#include <chrono>
+#include <format>
 #include <QCommonStyle>
 #include <QSettings>
 #include <QDebug>
@@ -14,6 +16,9 @@
 #include <QStandardPaths>
 #include <QFileDialog>
 #include <QActionGroup>
+#include <QElapsedTimer>
+#include <QSurfaceFormat>
+#include <QWindow>
 #include <QProgressDialog>
 #include <QFileInfo>
 #include <QDateTime>
@@ -22,12 +27,15 @@
 #include <QSizePolicy>
 
 #include "mainwindow.h"
+#include "data/PerformanceMetrics.h"
 #include "ui_mainwindow.h"
 #include "widgets/WaitCursorGuard.h"
 
 #include "config/Config.h"
 #include "config/ConfigConstants.h"
+#include "core/AppImagePaths.h"
 #include "core/CommandLineParser.h"
+#include "core/ProcessMemory.h"
 #include "plugins/CppModuleBuilder.h"
 #include "plugins/ModelLoader.h"
 #include "plugins/PluginLoader.h"
@@ -39,6 +47,7 @@
 #include "widgets/SceneWidget.h"
 #include "widgets/SubstatesDockWidget.h"
 #include "widgets/AboutDialog.h"
+#include "widgets/ActionsMenu.h"
 #include "widgets/ColorSettingsDialog.h"
 #include "widgets/CompilationLogWidget.h"
 #include "widgets/CompilationSettingsWidget.h"
@@ -46,6 +55,7 @@
 #include "widgets/ReductionDialog.h"
 #include "widgets/CustomDirectoryDialog.h"
 #include "widgets/PerformanceSettingsDialog.h"
+#include "widgets/LocaleSettingsDialog.h"
 
 
 namespace
@@ -77,6 +87,7 @@ inline std::string sourceFileParentDirectoryAbsolutePath(const std::source_locat
  *    - Otherwise, the base directory itself is returned.
  * 5. If neither environment variable nor CMake path exists or is invalid,
  *    an empty QString is returned, meaning the current working directory should be used.
+ * 6. A base directory located inside the mounted AppImage is treated like a missing one (empty QString).
  *
  * @note The returned path is absolute and normalized.
  *
@@ -104,6 +115,14 @@ QString getOOpenCalStartPath()
     if (baseDir.isEmpty() || !dir.exists())
     {
         // Invalid or missing directory → return empty (current path)
+        return QString();
+    }
+
+    // In the AppImage OOPENCAL_DIR points to the bundled headers inside the mounted image (e.g.
+    // /tmp/.mount_XXXX/compiler/include). It is needed for compiling models, but it is not a place the user wants
+    // to browse (and it vanishes when the application exits), so do not start file dialogs there.
+    if (viz::appimage::isInsideMountedImage(dir.absolutePath()))
+    {
         return QString();
     }
 
@@ -524,7 +543,7 @@ SimulationDirectorySummary inspectSimulationDirectory(const QString& configFileP
         {
             addFileToGroup(summary.reductionFiles, fileInfo);
         }
-        else if (startsWithOutputPrefix && (lowerName.endsWith(".bin") || lowerName.endsWith(".txt")))
+        else if (startsWithOutputPrefix && (lowerName.endsWith(".bin") || lowerName.endsWith(".blosc") || lowerName.endsWith(".txt")))
         {
             addFileToGroup(summary.dataFiles, fileInfo);
         }
@@ -625,6 +644,7 @@ MainWindow::MainWindow(QWidget* parent)
     // Initialize substate dock widget from UI
     ui->substatesDockWidget->initializeFromUI();
     ui->substatesDockWidget->hide();  // Hidden by default until simulation data is loaded
+    createSubstatesPanelAction();
 
     setupConnections();
     configureButtons();
@@ -632,6 +652,22 @@ MainWindow::MainWindow(QWidget* parent)
     recreateModelMenuActions();
     createViewModeActionGroup();
     updateRecentDirectoriesMenu();
+
+    // The Actions menu (declared in mainwindow.ui) lists the actions of plugins (exports, analyses...) for the current
+    // model, see plugins/ActionApi.h
+    actionsMenu = new ActionsMenu(
+        ui->menuActions,
+        this,
+        [this] { return ui->sceneWidget->getCurrentModelName(); },
+        [this] { return ui->inputFilePathLabel->getFileName(); });
+    connect(actionsMenu, &ActionsMenu::actionFinished, this,
+            [this]
+            {
+                // An action reads the data with its own reader, but the models keep some state in static members
+                // (e.g. maxima of fields used for colours), so read the displayed step again
+                if (! ui->inputFilePathLabel->getFileName().isEmpty())
+                    setPositionOnWidgets(currentStep);
+            });
 
     enterNoConfigurationFileMode();
 }
@@ -678,7 +714,25 @@ void MainWindow::connectMenuActions()
     connect(ui->actionColor_settings, &QAction::triggered, this, &MainWindow::onColorSettingsRequested);
     connect(ui->actionCompilation_settings, &QAction::triggered, this, &MainWindow::onCompilationSettingsRequested);
     connect(ui->actionPerformance_settings, &QAction::triggered, this, &MainWindow::onPerformanceSettingsRequested);
-    connect(ui->actionCellRendering, &QAction::triggered, this, &MainWindow::onCellRenderingToggled);
+    connect(ui->actionLocale_settings, &QAction::triggered, this, &MainWindow::onLocaleSettingsRequested);
+
+    // Settings -> Rendering: exactly one of the modes is always selected
+    {
+        using GridWorldMapping::GridRenderingMode;
+        auto* renderingModeGroup = new QActionGroup(this);
+        renderingModeGroup->setExclusive(true);
+        const std::pair<QAction*, GridRenderingMode> renderingModeActions[] = {
+            {ui->actionRenderingPoints, GridRenderingMode::Points},
+            {ui->actionRenderingCells, GridRenderingMode::Cells},
+            {ui->actionRenderingTexture, GridRenderingMode::Texture},
+        };
+        for (const auto& [action, mode] : renderingModeActions)
+        {
+            renderingModeGroup->addAction(action);
+            connect(action, &QAction::triggered, this, [this, mode] { onRenderingModeSelected(mode); });
+        }
+        syncRenderingModeMenu(); // the check mark of the default mode (the .ui file has to agree with it, but it is not trusted)
+    }
 
     {
         // Restore persisted state (enabled by default) before connecting, to avoid a needless save
@@ -695,12 +749,23 @@ void MainWindow::connectMenuActions()
         ui->actionShowToolTip->setChecked(showToolTip);
     }
     connect(ui->actionShowToolTip, &QAction::toggled, this, &MainWindow::onToolTipToggled);
+
+    {
+        // Simulated time: written as days/hours/minutes/seconds by default; the choice is persisted
+        const QSettings settings;
+        const bool prettyTime = settings.value("time/prettyFormat", true).toBool();
+        ui->actionPrettyTimeFormat->setChecked(prettyTime);
+        ui->sceneWidget->setPrettyTimeFormat(prettyTime);
+    }
+    connect(ui->actionPrettyTimeFormat, &QAction::toggled, this, &MainWindow::onPrettyTimeFormatToggled);
+    connect(ui->sceneWidget, &SceneWidget::stepTimeFileInvalid, this, &MainWindow::onStepTimeFileInvalid);
     connect(ui->actionShow_reduction, &QAction::triggered, this, &MainWindow::onShowReductionRequested);
 
     // View mode actions
     connect(ui->action2DMode, &QAction::triggered, this, &MainWindow::on2DModeRequested);
     connect(ui->action3DMode, &QAction::triggered, this, &MainWindow::on3DModeRequested);
     connect(ui->actionCrossSectionControls, &QAction::toggled, this, &MainWindow::onCrossSectionControlsToggled);
+    connect(ui->actionResetView, &QAction::triggered, this, &MainWindow::onResetCameraRequested);
     connect(ui->actionGridLines, &QAction::triggered, this, &MainWindow::onGridLinesToggled);
     connect(ui->actionLineDetection, &QAction::triggered, this, &MainWindow::onLineDetectionToggled);
     connect(ui->actionFlatSceneBackground, &QAction::triggered, this, &MainWindow::onFlatSceneBackgroundToggled);
@@ -866,6 +931,10 @@ void MainWindow::connectSliders()
             QOverload<int>::of(&QSpinBox::valueChanged),
             ui->sliceSlider,
             &QSlider::setValue);
+    connect(ui->sliceZGapSpinBox,
+            QOverload<int>::of(&QSpinBox::valueChanged),
+            this,
+            &MainWindow::onVolumeZGapChanged);
     connect(ui->sliceSlider,
             &QSlider::valueChanged,
             ui->sliceSpinBox,
@@ -1075,6 +1144,22 @@ void MainWindow::onToolTipToggled(bool checked)
     {
         ui->sceneWidget->setToolTipEnabled(checked);
     }
+}
+
+void MainWindow::onPrettyTimeFormatToggled(bool checked)
+{
+    QSettings settings;
+    settings.setValue("time/prettyFormat", checked);
+
+    ui->sceneWidget->setPrettyTimeFormat(checked);
+}
+
+void MainWindow::onStepTimeFileInvalid(const QString& message)
+{
+    QMessageBox::warning(this,
+                         tr("Invalid time file"),
+                         tr("The file with the simulated time of the steps can not be used, only the step number will be shown.\n\n%1")
+                             .arg(message));
 }
 
 void MainWindow::syncToolTipCheckbox()
@@ -1384,6 +1469,7 @@ bool MainWindow::setPositionOnWidgets(StepIndex stepPosition, bool updateSlider)
             ui->updatePositionSlider->setValue(static_cast<int>(stepPosition));
         }
         ui->positionSpinBox->setValue(static_cast<int>(stepPosition));
+        ui->substatesDockWidget->setCurrentStep(stepPosition); // marks the step on the plot of a cell history
     }
     catch (const std::exception& e)
     {
@@ -1505,12 +1591,33 @@ void MainWindow::clearActiveSubstates()
     activeSubstatesFor3D.clear();
 }
 
+void MainWindow::createSubstatesPanelAction()
+{
+    // The panel normally appears when a cell is clicked. When nothing is visible yet (a 3D model shows nothing
+    // until a substate is chosen to be drawn) there is nothing to click, so it can be opened from the menu too.
+    // The action of the dock widget is checked as long as the panel is visible, whichever way it was opened.
+    QAction* action = ui->substatesDockWidget->toggleViewAction();
+    action->setText(tr("Substate parameters"));
+    action->setToolTip(tr("Show the panel with the parameters of the substates (Min/Max, colours, what to draw)"));
+    action->setEnabled(false); // until a model is loaded
+
+    ui->menuView->insertAction(ui->actionGridLines, action);
+    ui->menuView->insertSeparator(ui->actionGridLines);
+
+    // Only a click of the user (not hiding by a click on the scene) keeps the panel open
+    connect(action, &QAction::triggered, this, [this](bool checked) { ui->substatesDockWidget->setKeptOpen(checked); });
+}
+
 void MainWindow::updateSubstateDockeWidget()
 {
     if (ui->substatesDockWidget && ui->sceneWidget->getSettingParameter())
     {
         auto settingParam = const_cast<SettingParameter*>(ui->sceneWidget->getSettingParameter());
         settingParam->initializeSubstateInfo();
+        // Also without any substate in Header.txt: the panel is where a substate is added ("Add substate...")
+        ui->substatesDockWidget->toggleViewAction()->setEnabled(true);
+        // In a native 3D model the substates are drawn in the volume, in a 2D model they are altitudes
+        ui->substatesDockWidget->setNative3DVolumeMode(ui->sceneWidget->isNative3DModel());
         ui->substatesDockWidget->updateSubstates(settingParam);
 
         // TODO: GB: Do we really need to send this to MainWindow? Maybe SubstatesDockWidget can directly control SceneWidget?
@@ -1598,8 +1705,8 @@ void MainWindow::openConfigurationFile(const QString& configFileName, std::share
         // Synchronize flat scene background checkbox with current visibility state
         syncFlatSceneBackgroundCheckbox();
 
-        // Synchronize cell rendering checkbox with current setting
-        syncCellRenderingCheckbox();
+        // Select the rendering mode which is currently used in Settings -> Rendering
+        syncRenderingModeMenu();
 
         // Synchronize tooltip checkbox with current setting
         syncToolTipCheckbox();
@@ -1653,21 +1760,61 @@ void MainWindow::onPerformanceSettingsRequested()
     delete perfSettings;  // Modal dialog, delete after use
 }
 
-void MainWindow::onCellRenderingToggled(bool checked)
+void MainWindow::onLocaleSettingsRequested()
+{
+    LocaleSettingsDialog dialog(this);
+    if (dialog.exec() != QDialog::Accepted || ! dialog.localeChanged())
+        return;
+
+    // The locale is used when the data is read, so what is shown now was read in the previous one
+    if (! ui->actionReloadData->isEnabled())
+        return; // no simulation is open
+
+    const auto answer = QMessageBox::question(this, tr("Number Locale"),
+                                              tr("The new locale is used whenever the data of a model is read.\n\n"
+                                                 "Reload the data of the current model now?\n"
+                                                 "(The values from Header.txt, e.g. min and max of the substates, are read when the "
+                                                 "model directory is opened, so open it again to read them in the new locale.)"),
+                                              QMessageBox::Yes | QMessageBox::No, QMessageBox::Yes);
+    if (answer == QMessageBox::Yes)
+        onReloadDataRequested();
+}
+
+void MainWindow::onRenderingModeSelected(GridWorldMapping::GridRenderingMode mode)
 {
     if (ui->sceneWidget)
     {
-        ui->sceneWidget->setUseCellRendering(checked);
+        ui->sceneWidget->setGridRenderingMode(mode);
         ui->sceneWidget->setViewMode2D(); // this is to refresh visualization
     }
 }
 
-void MainWindow::syncCellRenderingCheckbox()
+void MainWindow::setGridRenderingMode(GridWorldMapping::GridRenderingMode mode)
 {
     if (ui->sceneWidget)
     {
-        bool useCellRendering = ui->sceneWidget->getUseCellRendering();
-        ui->actionCellRendering->setChecked(useCellRendering);
+        ui->sceneWidget->setGridRenderingMode(mode);
+        syncRenderingModeMenu();
+    }
+}
+
+void MainWindow::syncRenderingModeMenu()
+{
+    if (ui->sceneWidget)
+    {
+        using GridWorldMapping::GridRenderingMode;
+        switch (ui->sceneWidget->getGridRenderingMode())
+        {
+        case GridRenderingMode::Points:
+            ui->actionRenderingPoints->setChecked(true);
+            break;
+        case GridRenderingMode::Cells:
+            ui->actionRenderingCells->setChecked(true);
+            break;
+        case GridRenderingMode::Texture:
+            ui->actionRenderingTexture->setChecked(true);
+            break;
+        }
     }
 }
 
@@ -1730,7 +1877,7 @@ void MainWindow::recreateModelMenuActions()
             ui->menuModel->addAction(action);
 
             connect(action, &QAction::triggered, this, &MainWindow::onModelSelected);
-            cout << "+ Model: " << modelName << endl;
+            std::cout << "+ Model: " << modelName << std::endl;
         }
     }
 
@@ -1764,7 +1911,7 @@ void MainWindow::onLoadPluginRequested()
 
         QMessageBox::information(this,
                                  tr("Plugin Loaded"),
-                                 tr("Plugin loaded successfully!\n\nNew models are now available in the Model menu.\n\nPath: %1")
+                                 tr("Plugin loaded successfully!\n\nNew models (Model menu) and actions (Actions menu) provided by the plugin are now available.\n\nPath: %1")
                                      .arg(pluginPath));
     }
     else
@@ -1783,10 +1930,12 @@ void MainWindow::onLoadModelFromDirectoryRequested()
 
     // Set the starting directory using the same logic as the original dialog
     QString startPath = getOOpenCalStartPath();
-    if (! startPath.isEmpty())
+    if (startPath.isEmpty())
     {
-        dialog.setStartDirectory(startPath);
+        // No usable OOpenCAL directory (e.g. AppImage): start where the user launched the application
+        startPath = viz::appimage::defaultStartDirectory();
     }
+    dialog.setStartDirectory(startPath);
 
     if (QDialog::Accepted == dialog.exec())
     {
@@ -1867,6 +2016,11 @@ void MainWindow::loadModelFromDirectory(const QString& modelDirectory, bool forc
         QApplication::processEvents();
 
         PluginLoader& pluginLoader = PluginLoader::instance();
+        if (pluginLoader.isPluginLoaded(result.compiledModulePath))
+        {
+            // Overriding unloads the old library; the visualizer still refers to its code, so drop it first.
+            ui->sceneWidget->releaseVisualizer();
+        }
         if (! pluginLoader.loadPlugin(result.compiledModulePath, /*overridePlugin=*/true))
         {
             progress.close();
@@ -2097,10 +2251,26 @@ void MainWindow::syncFlatSceneBackgroundCheckbox()
 
 void MainWindow::updateCameraControlsVisibility()
 {
+    // The XY plane drawn as a height surface (a substate used as its height) is the only plane seen with the 3D camera
     const bool is3DMode =
         ui->sceneWidget->getViewMode() == ViewMode::Mode3D &&
-        !ui->sceneWidget->isCrossSectionView();
+        (!ui->sceneWidget->isCrossSectionView() || ui->sceneWidget->isNative3DXYSliceView());
     ui->camera3DControlsWidget->setVisible(is3DMode);
+}
+
+void MainWindow::syncViewModeActionsWithScene()
+{
+    const bool is3DMode = ui->sceneWidget->getViewMode() == ViewMode::Mode3D;
+    {
+        QSignalBlocker blocker2D(ui->action2DMode);
+        QSignalBlocker blocker3D(ui->action3DMode);
+        ui->action2DMode->setChecked(!is3DMode);
+        ui->action3DMode->setChecked(is3DMode);
+    }
+    syncCameraSliders();
+    updateCameraControlsVisibility();
+    syncFlatSceneBackgroundCheckbox();
+    syncToolTipCheckbox();
 }
 
 void MainWindow::updateSliceControls(bool resetSelection)
@@ -2114,8 +2284,13 @@ void MainWindow::updateSliceControls(bool resetSelection)
     {
         QSignalBlocker blocker(ui->actionCrossSectionControls);
         ui->actionCrossSectionControls->setChecked(false);
+        ui->actionCrossSectionControls->setToolTip(
+            tr("Cross-section controls are only available for 3D models with a substate used as altitude"));
         return;
     }
+
+    ui->actionCrossSectionControls->setToolTip(
+        tr("Show controls for axis-aligned cross-sections"));
 
     if (!resetSelection)
         return;
@@ -2148,6 +2323,33 @@ void MainWindow::updateSliceControls(bool resetSelection)
     ui->sliceSlider->setEnabled(false);
     ui->sliceSpinBox->setEnabled(false);
     ui->sliceRangeLabel->setEnabled(false);
+
+    {
+        // Show what the scene really uses (a new model starts without any spacing)
+        QSignalBlocker gapBlocker(ui->sliceZGapSpinBox);
+        ui->sliceZGapSpinBox->setValue(ui->sceneWidget->native3DVolumeZGap());
+    }
+    updateZGapControls();
+}
+
+void MainWindow::updateZGapControls()
+{
+    // Only a native 3D model has Z planes to pull apart, and only the complete volume shows them all
+    const bool native3D = ui->sceneWidget->isNative3DModel();
+    const bool volumeView = ui->sliceViewComboBox->currentIndex() <= 0;
+    ui->sliceZGapLabel->setVisible(native3D);
+    ui->sliceZGapSpinBox->setVisible(native3D);
+    ui->sliceZGapLabel->setEnabled(volumeView);
+    ui->sliceZGapSpinBox->setEnabled(volumeView);
+}
+
+void MainWindow::onVolumeZGapChanged(int gapPlanes)
+{
+    if (!ui->sceneWidget->isNative3DModel())
+        return;
+
+    WaitCursorGuard waitCursor("Updating Z spacing...");
+    ui->sceneWidget->setNative3DVolumeZGap(gapPlanes);
 }
 
 void MainWindow::onCrossSectionControlsToggled(bool checked)
@@ -2187,6 +2389,8 @@ void MainWindow::onSliceViewChanged(int viewIndex)
 {
     if (!ui->sceneWidget->hasSliceable3DView())
         return;
+
+    updateZGapControls();
 
     if (viewIndex <= 0)
     {
@@ -2250,13 +2454,8 @@ void MainWindow::onSliceViewChanged(int viewIndex)
     else
         ui->sceneWidget->setSubstate3DSlice(axis, initialIndex);
 
-    QSignalBlocker blocker2D(ui->action2DMode);
-    QSignalBlocker blocker3D(ui->action3DMode);
-    ui->action2DMode->setChecked(true);
-    ui->action3DMode->setChecked(false);
-    updateCameraControlsVisibility();
-    syncFlatSceneBackgroundCheckbox();
-    syncToolTipCheckbox();
+    // The scene decides: a plane is flat and seen from above, except the XY plane drawn as a height surface (issue #171)
+    syncViewModeActionsWithScene();
 }
 
 void MainWindow::onSliceChanged(int fixedIndex)
@@ -2421,6 +2620,90 @@ void MainWindow::setWidgetsEnabledState(bool enabled)
     changeWhichButtonsAreEnabled();
 }
 
+int MainWindow::runBenchmark()
+{
+    const SettingParameter* parameters = ui->sceneWidget ? ui->sceneWidget->getSettingParameter() : nullptr;
+    if (!parameters)
+    {
+        std::cerr << "Error: --benchmark needs simulation data: give a directory with the data or a configuration file." << std::endl;
+        return 1;
+    }
+
+    // Steps to show: from the current one (--step) to the last one. If the config lists the available steps, only them.
+    std::vector<StepIndex> steps;
+    if (availableSteps.empty())
+    {
+        for (StepIndex step = currentStep; step <= totalSteps(); ++step)
+            steps.push_back(step);
+    }
+    else
+    {
+        std::ranges::copy_if(availableSteps, std::back_inserter(steps), [this](StepIndex step) { return step >= currentStep; });
+    }
+    if (steps.empty())
+    {
+        std::cerr << "Error: --benchmark: there is no step to show from step " << currentStep << " on." << std::endl;
+        return 1;
+    }
+
+    // The scene can be painted only when the window is on the screen
+    {
+        QElapsedTimer waiting;
+        waiting.start();
+        while (!(windowHandle() && windowHandle()->isExposed()) && waiting.elapsed() < 10000)
+            QApplication::processEvents(QEventLoop::AllEvents, 50);
+    }
+
+    const bool flatView = !ui->sceneWidget->isNative3DModel();
+    const auto requestedMode = ui->sceneWidget->getGridRenderingMode();
+    const auto effectiveMode = ui->sceneWidget->effectiveGridRenderingMode();
+
+    std::cout << "=== OOpenCal-Viewer benchmark ===\n"
+              << std::format("Grid:              {} rows x {} columns x {} slices\n", parameters->numberOfRowsY, parameters->numberOfColumnX, parameters->numberOfSlicesZ);
+    if (flatView)
+    {
+        std::cout << std::format("Rendering mode:    {}", GridWorldMapping::toString(effectiveMode));
+        if (effectiveMode != requestedMode)
+            std::cout << std::format(" (requested {}, but the grid is too large for a texture)", GridWorldMapping::toString(requestedMode));
+        std::cout << "\n";
+    }
+    else
+    {
+        std::cout << "Rendering mode:    not used (native 3D volume)\n";
+    }
+    std::cout << std::format("OpenGL renderer:   {}\n", ui->sceneWidget->glRendererName().toStdString())
+              << std::format("Swap interval:      {} (0 = vsync off)\n", QSurfaceFormat::defaultFormat().swapInterval())
+              << std::format("Steps:             {} (from {} to {}); the first one is a warm-up and is not counted\n", steps.size(), steps.front(), steps.back())
+              << std::flush;
+
+    // The metrics of PerformanceMetrics would print a block for every step and make the measurement slower
+    const bool metricsWereEnabled = PerformanceMetrics::isEnabled();
+    PerformanceMetrics::setEnabled(false);
+
+    std::vector<Benchmark::StepTimes> measured;
+    const auto loopStart = std::chrono::steady_clock::now();
+    for (std::size_t i = 0; i < steps.size(); ++i)
+    {
+        const Benchmark::StepTimes times = ui->sceneWidget->benchmarkStep(steps[i]);
+        const bool warmUp = (i == 0 && steps.size() > 1);
+        if (!warmUp)
+            measured.push_back(times);
+
+        std::cout << std::format("step {:>7}: read {:>10.2f}  coloring {:>10.2f}  VTK update {:>10.2f}  render {:>10.2f}  total {:>10.2f} ms{}\n",
+                                 steps[i], times.readMs, times.coloringMs, times.vtkUpdateMs, times.renderMs, times.totalMs(),
+                                 warmUp ? "  (warm-up)" : "")
+                  << std::flush;
+    }
+    const std::chrono::duration<double> loopDuration = std::chrono::steady_clock::now() - loopStart;
+    PerformanceMetrics::setEnabled(metricsWereEnabled);
+
+    std::cout << "\n" << std::format("Measured steps: {}\n", measured.size()) << Benchmark::formatTable(Benchmark::summarize(measured))
+              << std::format("\nWall time of all {} steps: {:.2f} s\n", steps.size(), loopDuration.count());
+    if (const auto peakMemory = ProcessMemory::peakResidentMegabytes())
+        std::cout << std::format("Peak memory (RSS): {:.0f} MB\n", *peakMemory);
+    std::cout << std::flush;
+    return 0;
+}
 
 void MainWindow::applyCommandLineOptions(const CommandLineParser& cmdParser)
 {
@@ -2468,6 +2751,18 @@ void MainWindow::applyCommandLineOptions(const CommandLineParser& cmdParser)
         {
             std::cerr << "Warning: Invalid step value: " << stepValue << std::endl;
         }
+    }
+
+    // --benchmark: measure the steps one after another and exit. It replaces the playback and the generation of the image
+    // or the movie, because they would add timers and delays to the measurement.
+    if (cmdParser.isBenchmarkRequested())
+    {
+        if (cmdParser.isAutoPlayRequested() || cmdParser.getGenerateImagePath() || cmdParser.getGenerateMoviePath())
+            std::cerr << "Warning: --benchmark replaces --autoPlay, --generateImagePath and --generateMoviePath, which are ignored." << std::endl;
+
+        // Run it from the event loop: the window has to be shown first
+        QTimer::singleShot(0, this, [this] { QCoreApplication::exit(runBenchmark()); });
+        return;
     }
 
     // Handle generateImagePath - generate image and optionally exit
@@ -2593,6 +2888,7 @@ void MainWindow::initializeReductionManager(const QString& configFileName, std::
     {
         reductionManager.reset();
         ui->actionShow_reduction->setEnabled(false);
+        ui->reductionWidget->showError(QString::fromStdString(e.what()));
         std::cerr << "Error initializing ReductionManager: " << e.what() << std::endl;
     }
 }
@@ -2841,6 +3137,26 @@ void MainWindow::onRecentDirectoryTriggered()
 
 void MainWindow::apply3DSubstateSelection(const std::vector<std::string>& fieldNamesTopToBottom)
 {
+    if (ui->sceneWidget->isNative3DModel())
+    {
+        // Every cell of a native 3D model has its own place in 3D, so the checked substates are not heights:
+        // they are what the voxels of the volume are made of. There is no mode to switch, only to redraw.
+        // The exception is the XY plane (fixed Z): its cells lie on one plane, so there the checked substates
+        // are the height of the plane (issue #171) and the plane is shown with the 3D camera.
+        WaitCursorGuard waitCursor("Updating 3D volume...");
+        activeSubstatesFor3D = fieldNamesTopToBottom;
+        ui->sceneWidget->setActiveSubstatesFor3D(fieldNamesTopToBottom);
+        ui->substatesDockWidget->setActiveSubstates(fieldNamesTopToBottom);
+        if (ui->sceneWidget->isNative3DSliceView())
+        {
+            ui->sceneWidget->updateNative3DSliceElevation();
+            syncViewModeActionsWithScene();
+            return;
+        }
+        ui->sceneWidget->refreshVisualization();
+        return;
+    }
+
     if (fieldNamesTopToBottom.empty())
     {
         // Show wait cursor during view mode change
@@ -2935,6 +3251,14 @@ void MainWindow::onDeactivateRequested()
     
     // Uncheck all use2D checkboxes
     ui->substatesDockWidget->uncheckAllUse2DCheckboxes();
+
+    // The substates shown in the volume of a native 3D model are deactivated too
+    if (ui->sceneWidget->isNative3DModel())
+    {
+        ui->substatesDockWidget->uncheckAllUse3DCheckboxes();
+        ui->sceneWidget->setActiveSubstatesFor3D({});
+        activeSubstatesFor3D.clear();
+    }
     
     // Immediately refresh visualization to show the change
     ui->sceneWidget->refreshVisualization();

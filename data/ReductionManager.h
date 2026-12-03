@@ -42,6 +42,11 @@ public:
      *  @return Formatted string like "sum=12057, min=1, max=1" or empty if not available */
     QString getFormattedReductionString(int stepNumber) const;
 
+    /** @brief Value of a reduction as it is shown to the user: a zero-only fractional part is dropped.
+     *  @param value Text of the value as it is written in the reduction file (e.g., "12.000000" or "12,000000")
+     *  @return "12" for "12.000000", while "0.500000" and text which is not a plain number stay as they are */
+    static QString formatValue(const QString& value);
+
     /** @brief Gets error message if loading failed.
      *  @return Error message or empty string if no error */
     QString getErrorMessage() const
@@ -66,6 +71,9 @@ private:
      *  @param values Output parameter for the parsed values
      *  @return True if parsing was successful */
     bool parseLine(const QString& line, int& stepNumber, std::map<QString, QString>& values) const;
+
+    /** @brief Explains in one sentence why parseLine() rejected the line (for the error message). */
+    static QString describeParseFailure(const QString& line);
 
     std::map<int, ReductionData> reductionDataByStep; ///< Map of step number to reduction data
     bool dataLoaded = false;                          ///< Flag indicating if data was loaded successfully

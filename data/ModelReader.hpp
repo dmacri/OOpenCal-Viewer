@@ -14,10 +14,15 @@
 #include <filesystem>
 #include <format>
 #include <fstream>
+#include <functional>
 #include <future>
 #include <iostream>
+#include <limits>
+#include <optional>
 #include <ranges>
 #include <regex>
+#include <string_view>
+#include <stdexcept>
 #include <unordered_map>
 #include <vector>
 
@@ -26,6 +31,15 @@
 #include "visualiser/SettingParameter.h"
 #include "plugins/CellConcept.hpp"
 #include "data/PerformanceMetrics.h"
+#include "data/CompressedStepReader.hpp"
+
+/** @brief How the data of one step is stored on disk (value of `mode` in Header.txt). */
+enum class ReadMode
+{
+    Text,      ///< `<name><node>.txt`: one text line per row of cells
+    Binary,    ///< `<name><node>.bin`: raw `sizeof(Cell)` structs, row by row
+    Compressed ///< `<name><node>.blosc`: the same bytes as Binary, compressed per step with C-Blosc2
+};
 
 /** @class ModelReader
  * @brief Template class for reading and processing model data from files.
@@ -80,6 +94,29 @@ public:
      * @param lines Pointer to the line data structure */
     template<class Matrix>
     void readStageStateFromFilesForStep(Matrix& m, SettingParameter* sp, Line* lines);
+
+    /** @brief Reads one cell at many simulation steps (history of a cell).
+     *
+     * Only the record of the requested cell is read at each step: in the binary mode a single
+     * `sizeof(Cell)` record is read from the file, in the text mode the lines up to the cell's row are
+     * skipped. The node which contains the cell is found separately for every step, because the
+     * size of the nodes may change between steps.
+     *
+     * @param sp       Setting parameters (output file name, read mode, number of nodes)
+     * @param row      Row of the cell in the whole grid
+     * @param col      Column of the cell in the whole grid
+     * @param slice    Slice (Z plane) of the cell in the whole grid; 0 for 2D models
+     * @param steps    Steps to read
+     * @param progress Optional callback `(done, total)`; return false from it to cancel
+     * @return one entry per step; empty when the cell could not be read at that step
+     *         (a step that was not read because of a cancellation is empty too) */
+    [[nodiscard]] std::vector<std::optional<Cell>> readCellAcrossSteps(
+        const SettingParameter& sp,
+        int row,
+        int col,
+        int slice,
+        const std::vector<StepIndex>& steps,
+        const std::function<bool(std::size_t done, std::size_t total)>& progress = {});
 
     /** @brief Loads step offset data from text files into an internal hash map.
      *
@@ -146,24 +183,38 @@ private:
                                                                                const std::string& fileName,
                                                                                NodeIndex node,
                                                                                ColumnRowSlice& dimensions,
-                                                                               bool isBinary = false);
+                                                                               ReadMode mode = ReadMode::Text);
 
-    [[nodiscard]] ColumnRowSlice readDimensionsForStepFromFile(StepIndex step, const std::string& fileName, NodeIndex node, bool isBinary = false);
+    [[nodiscard]] ColumnRowSlice readDimensionsForStepFromFile(StepIndex step, const std::string& fileName, NodeIndex node, ReadMode mode = ReadMode::Text);
 
     std::vector<ColumnRowSlice> localDimensionsForAllNodes(StepIndex step,
                                                            NodeIndex nNodeX,
                                                            NodeIndex nNodeY,
                                                            NodeIndex nNodeZ,
                                                            const std::string& fileName,
-                                                           bool isBinary = false);
+                                                           ReadMode mode = ReadMode::Text);
 };
 
 /////////////////////////////
 namespace ReaderHelpers /// functions which are not templates
 {
-[[nodiscard]] inline std::string giveMeFileName(const std::string& fileName, NodeIndex node, bool isBinary = false)
+/** @brief Converts the `mode` value from Header.txt. Unknown values are read as text, as before. */
+[[nodiscard]] inline ReadMode parseReadMode(std::string_view mode)
 {
-    const auto extention = isBinary ? "bin" : "txt";
+    if (mode == "binary")
+        return ReadMode::Binary;
+    if (mode == "compressed")
+        return ReadMode::Compressed;
+    return ReadMode::Text;
+}
+
+[[nodiscard]] inline std::string giveMeFileName(const std::string& fileName, NodeIndex node, ReadMode mode = ReadMode::Text)
+{
+    const char* extention = "txt";
+    if (mode == ReadMode::Binary)
+        extention = "bin";
+    else if (mode == ReadMode::Compressed)
+        extention = "blosc";
     return std::format("{}{}.{}", fileName, node, extention);
 }
 
@@ -187,10 +238,10 @@ ColumnRowSlice calculateXYZOffsetForNode(NodeIndex node,
 /////////////////////////////
 
 template<CellLike Cell>
-ColumnRowSlice ModelReader<Cell>::readDimensionsForStepFromFile(StepIndex step, const std::string& fileName, NodeIndex node, bool isBinary)
+ColumnRowSlice ModelReader<Cell>::readDimensionsForStepFromFile(StepIndex step, const std::string& fileName, NodeIndex node, ReadMode mode)
 {
     ColumnRowSlice dimensions;
-    std::ifstream file [[maybe_unused]] = readColumnAndRowForStepFromFileReturningStream(step, fileName, node, dimensions, isBinary);
+    std::ifstream file [[maybe_unused]] = readColumnAndRowForStepFromFileReturningStream(step, fileName, node, dimensions, mode);
     return dimensions;
 }
 
@@ -199,11 +250,11 @@ std::ifstream ModelReader<Cell>::readColumnAndRowForStepFromFileReturningStream(
                                                                                 const std::string& fileName,
                                                                                 NodeIndex node,
                                                                                 ColumnRowSlice& dimensions,
-                                                                                bool isBinary)
+                                                                                ReadMode mode)
 {
-    const auto fileNameTmp = ReaderHelpers::giveMeFileName(fileName, node, isBinary);
+    const auto fileNameTmp = ReaderHelpers::giveMeFileName(fileName, node, mode);
 
-    std::ifstream file(fileNameTmp, isBinary ? std::ios::binary : std::ios::in);
+    std::ifstream file(fileNameTmp, mode == ReadMode::Text ? std::ios::in : std::ios::binary);
     if (! file.is_open())
     {
         throw std::runtime_error(std::format("Can't read '{}' in {} function", fileNameTmp, __func__));
@@ -216,9 +267,9 @@ std::ifstream ModelReader<Cell>::readColumnAndRowForStepFromFileReturningStream(
         throw std::runtime_error(std::format("Seek failed in '{}' at position {}", fileNameTmp, fPos));
     }
 
-    if (isBinary)
+    if (mode != ReadMode::Text)
     {
-        // For binary mode, read dimensions from sceneSize in StepOffsetInfo
+        // For binary and compressed modes, read dimensions from sceneSize in StepOffsetInfo
         if (node >= nodeStepOffsets.size())
             throw std::runtime_error(std::format("Invalid node index {} in binary mode", node));
 
@@ -229,7 +280,7 @@ std::ifstream ModelReader<Cell>::readColumnAndRowForStepFromFileReturningStream(
         }
         else
         {
-            throw std::runtime_error(std::format("Binary mode requires sceneSize in step offset info for step {} node {}", step, node));
+            throw std::runtime_error(std::format("Binary and compressed modes require sceneSize in step offset info for step {} node {}", step, node));
         }
     }
     else
@@ -260,13 +311,13 @@ void ModelReader<Cell>::readStageStateFromFilesForStep(Matrix& m, SettingParamet
     perfSession.setCategory(PerformanceMetrics::MetricsCategory::DataLoading);
 
     const auto totalNodes = sp->nNodeX * sp->nNodeY * sp->nNodeZ;
-    const bool isBinary = (sp->readMode == "binary");
+    const ReadMode mode = ReaderHelpers::parseReadMode(sp->readMode);
     const auto localDimensions = localDimensionsForAllNodes(sp->step,
                                                             sp->nNodeX,
                                                             sp->nNodeY,
                                                             sp->nNodeZ,
                                                             sp->outputFileName,
-                                                            isBinary);
+                                                            mode);
 
     size_t totalCellsForThisCall = 0;
     for (const auto& dimensions : localDimensions)
@@ -290,7 +341,7 @@ void ModelReader<Cell>::readStageStateFromFilesForStep(Matrix& m, SettingParamet
                                                                           sp->outputFileName,
                                                                           node,
                                                                           dimensions,
-                                                                          isBinary);
+                                                                          mode);
         if (! fp)
             throw std::runtime_error("Cannot open file for node " + std::to_string(node));
 
@@ -327,7 +378,7 @@ void ModelReader<Cell>::readStageStateFromFilesForStep(Matrix& m, SettingParamet
 
         bool localStartStepDone = false;
 
-        if (isBinary)
+        if (mode != ReadMode::Text)
         {
             const size_t cellCount = static_cast<size_t>(dimensions.column) *
                                      dimensions.row *
@@ -335,12 +386,21 @@ void ModelReader<Cell>::readStageStateFromFilesForStep(Matrix& m, SettingParamet
             const size_t cellSize = sizeof(Cell);
             const size_t totalBytes = cellCount * cellSize;
 
-            std::vector<char> buffer(totalBytes);
-            fp.read(buffer.data(), totalBytes);
-
-            if (fp.gcount() != static_cast<std::streamsize>(totalBytes))
+            std::vector<char> buffer;
+            if (mode == ReadMode::Compressed)
             {
-                throw std::runtime_error(std::format("Failed to read {} bytes from binary file for node {}", totalBytes, node));
+                // Decompresses to exactly what one step of a `.bin` file contains.
+                buffer = ReaderHelpers::readCompressedStep(fp, totalBytes);
+            }
+            else
+            {
+                buffer.resize(totalBytes);
+                fp.read(buffer.data(), totalBytes);
+
+                if (fp.gcount() != static_cast<std::streamsize>(totalBytes))
+                {
+                    throw std::runtime_error(std::format("Failed to read {} bytes from binary file for node {}", totalBytes, node));
+                }
             }
 
             for (int slice = 0; slice < dimensions.slice; ++slice)
@@ -399,7 +459,7 @@ void ModelReader<Cell>::readStageStateFromFilesForStep(Matrix& m, SettingParamet
                 {
                     if (! std::getline(fp, line))
                     {
-                        const auto fileNameTmp = ReaderHelpers::giveMeFileName(sp->outputFileName, node, isBinary);
+                        const auto fileNameTmp = ReaderHelpers::giveMeFileName(sp->outputFileName, node, mode);
                         throw std::runtime_error("Error reading entire line from " + fileNameTmp);
                     }
 
@@ -463,19 +523,141 @@ void ModelReader<Cell>::readStageStateFromFilesForStep(Matrix& m, SettingParamet
 }
 
 template<CellLike Cell>
+std::vector<std::optional<Cell>> ModelReader<Cell>::readCellAcrossSteps(
+    const SettingParameter& sp,
+    int row,
+    int col,
+    int slice,
+    const std::vector<StepIndex>& steps,
+    const std::function<bool(std::size_t done, std::size_t total)>& progress)
+{
+    std::vector<std::optional<Cell>> result(steps.size());
+
+    const ReadMode mode = ReaderHelpers::parseReadMode(sp.readMode);
+    const auto totalNodes = sp.nNodeX * sp.nNodeY * sp.nNodeZ;
+
+    for (std::size_t i = 0; i < steps.size(); ++i)
+    {
+        if (progress && ! progress(i, steps.size()))
+            return result; // cancelled, the remaining steps stay empty
+
+        const StepIndex step = steps[i];
+        try
+        {
+            const auto dimensions = localDimensionsForAllNodes(step, sp.nNodeX, sp.nNodeY, sp.nNodeZ, sp.outputFileName, mode);
+
+            for (NodeIndex node = 0; node < totalNodes; ++node)
+            {
+                const auto offset = ReaderHelpers::calculateXYZOffsetForNode(node, sp.nNodeX, sp.nNodeY, sp.nNodeZ, dimensions);
+                const auto& local = dimensions[node];
+
+                const int localX = col - offset.x();
+                const int localY = row - offset.y();
+                const int localZ = slice - offset.z();
+                if (localX < 0 || localY < 0 || localZ < 0 ||
+                    localX >= local.column || localY >= local.row || localZ >= local.slice)
+                {
+                    continue; // the cell is in another node
+                }
+
+                ColumnRowSlice ignoredDimensions;
+                std::ifstream fp = readColumnAndRowForStepFromFileReturningStream(step,
+                                                                                  sp.outputFileName,
+                                                                                  node,
+                                                                                  ignoredDimensions,
+                                                                                  mode);
+
+                // Same order as in readStageStateFromFilesForStep(): slice by slice, row by row
+                const std::size_t rowInNode = static_cast<std::size_t>(localZ) * local.row + localY;
+
+                Cell cell;
+                cell.startStep(static_cast<int>(step));
+
+                if (mode != ReadMode::Text)
+                {
+                    const std::size_t cellIndex = rowInNode * local.column + localX;
+
+                    std::vector<char> raw(sizeof(Cell));
+                    if (mode == ReadMode::Compressed)
+                    {
+                        // A compressed step cannot be seeked into: decompress the whole step of this node
+                        // and take the one record out of it.
+                        const std::size_t stepBytes = static_cast<std::size_t>(local.column) * local.row * local.slice * sizeof(Cell);
+                        const auto stepData = ReaderHelpers::readCompressedStep(fp, stepBytes);
+                        std::memcpy(raw.data(), stepData.data() + cellIndex * sizeof(Cell), sizeof(Cell));
+                    }
+                    else
+                    {
+                        fp.seekg(static_cast<std::streamoff>(cellIndex * sizeof(Cell)), std::ios::cur);
+                        fp.read(raw.data(), static_cast<std::streamsize>(raw.size()));
+                        if (fp.gcount() != static_cast<std::streamsize>(raw.size()))
+                            throw std::runtime_error("Failed to read a cell record");
+                    }
+
+                    Cell fromFile;
+                    std::memcpy(&fromFile, raw.data(), sizeof(Cell)); /// @note This erases the temporary object's vtable; the assignment copies the cell state only.
+                    cell = fromFile;
+                }
+                else
+                {
+                    for (std::size_t skipped = 0; skipped < rowInNode; ++skipped)
+                        fp.ignore(std::numeric_limits<std::streamsize>::max(), '\n');
+
+                    std::string line;
+                    if (! std::getline(fp, line))
+                        throw std::runtime_error("Failed to read a line of cells");
+
+                    // Cells in a line are separated by spaces
+                    std::size_t cursor = 0;
+                    std::string token;
+                    for (int column = 0; column <= localX; ++column)
+                    {
+                        while (cursor < line.size() && line[cursor] == ' ')
+                            ++cursor;
+                        if (cursor >= line.size())
+                            throw std::runtime_error("Line has fewer cells than expected");
+
+                        const std::size_t begin = cursor;
+                        while (cursor < line.size() && line[cursor] != ' ')
+                            ++cursor;
+                        token.assign(line, begin, cursor - begin);
+                    }
+
+                    std::vector<char> buffer(token.begin(), token.end());
+                    buffer.push_back('\0');
+                    cell.composeElement(buffer.data());
+                }
+
+                result[i] = std::move(cell);
+                break;
+            }
+        }
+        catch (const std::exception&)
+        {
+            // This step cannot be read; the entry stays empty
+        }
+    }
+
+    if (progress)
+        progress(steps.size(), steps.size());
+
+    return result;
+}
+
+template<CellLike Cell>
 std::vector<ColumnRowSlice> ModelReader<Cell>::localDimensionsForAllNodes(StepIndex step,
                                                                          NodeIndex nNodeX,
                                                                          NodeIndex nNodeY,
                                                                          NodeIndex nNodeZ,
                                                                          const std::string& fileName,
-                                                                         bool isBinary)
+                                                                         ReadMode mode)
 {
     const auto nodesCount = nNodeX * nNodeY * nNodeZ;
     std::vector<ColumnRowSlice> allDimensions(nodesCount);
 
     for (NodeIndex node = 0; node < nodesCount; node++)
     {
-        allDimensions[node] = readDimensionsForStepFromFile(step, fileName, node, isBinary);
+        allDimensions[node] = readDimensionsForStepFromFile(step, fileName, node, mode);
     }
     return allDimensions;
 }

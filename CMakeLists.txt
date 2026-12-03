@@ -2,6 +2,11 @@ cmake_minimum_required(VERSION 3.10)
 
 project(OOpenCal-Viewer)
 
+# Export compile_commands.json for tooling (clang-tidy, cppcheck, IWYU, etc.).
+# Must be set before the first add_executable(): the flag is read per target at
+# generation time, so setting it later leaves the main application out of the database.
+set(CMAKE_EXPORT_COMPILE_COMMANDS ON)
+
 set(CMAKE_CONFIGURATION_TYPES "Debug;Release")
 set(CMAKE_INCLUDE_CURRENT_DIR ON)
 
@@ -62,6 +67,27 @@ else()
 endif()
 
 set(BUILD_SHARED_LIBS OFF CACHE BOOL "Build libraries statically" FORCE)
+
+# ============================================
+# Compiler optimization level
+# ============================================
+# Choose it with:  -DOOPENCAL_OPTIMIZATION=<none|0|1|2|3|s|g|fast>
+#
+# Default = none: nothing is added, so the optimization is decided by CMAKE_BUILD_TYPE exactly as before
+# (no optimization at all when it is empty). Any other value is added after the flags of CMAKE_BUILD_TYPE, so it wins.
+#
+# The same value is the default for the model plugins (scripts/build_plugin.sh, examples/custom_model_plugin) and for the
+# models compiled on the fly by the Viewer, so all of them (and their precompiled headers) are optimized the same way.
+# See cmake/OOpenCalOptimization.cmake and doc/PRECOMPILED_HEADER.md
+list(APPEND CMAKE_MODULE_PATH "${CMAKE_SOURCE_DIR}/cmake")
+include(OOpenCalOptimization)
+oopencal_declare_optimization_option()
+oopencal_optimization_options(OOPENCAL_OPTIMIZATION_OPTIONS)
+if(OOPENCAL_OPTIMIZATION_OPTIONS)
+    message(STATUS "Optimization level: ${OOPENCAL_OPTIMIZATION_NORMALIZED} (${OOPENCAL_OPTIMIZATION_OPTIONS})")
+else()
+    message(STATUS "Optimization level: none (decided by CMAKE_BUILD_TYPE='${CMAKE_BUILD_TYPE}')")
+endif()
 
 # ============================================
 # Compiler warnings (optional, full strict set)
@@ -166,6 +192,7 @@ list(APPEND Sources
     config/Config.cpp
     config/ConfigCategory.cpp
     visualiser/SettingParameter.cpp
+    visualiser/SubstateString.cpp
     visualiser/VideoExporter.cpp
     visualiser/Visualiser.cpp
     visualiserProxy/SceneWidgetVisualizerFactory.cpp
@@ -176,24 +203,39 @@ list(APPEND Sources
     widgets/ColorSettings.cpp
     widgets/CompilationSettingsWidget.cpp
     widgets/AboutDialog.cpp
+    widgets/ActionParametersDialog.cpp
+    widgets/ActionsMenu.cpp
     widgets/CompilationLogWidget.cpp
     widgets/ReductionDialog.cpp
     widgets/ReductionDisplayWidget.cpp
     widgets/SubstateDisplayWidget.cpp
     widgets/SubstatesDockWidget.cpp
+    widgets/AddSubstateDialog.cpp
     widgets/CustomInteractorStyle.cpp
     widgets/RulerAxisActor2D.cpp
     widgets/CustomDirectoryDialog.cpp
     widgets/PerformanceSettingsDialog.cpp
+    widgets/LocaleSettingsDialog.cpp
+    widgets/CellHistoryDialog.cpp
+    widgets/StepRangeDialog.cpp
+    widgets/TimeSeriesPlot.cpp
     plugins/PluginLoader.cpp
+    plugins/ActionRegistry.cpp
+    data/SimulationHeader.cpp
+    plugins/ActionRunner.cpp
     plugins/ModelLoader.cpp
     plugins/CppModuleBuilder.cpp
     plugins/CompilationConfig.cpp
     plugins/PrecompiledHeader.cpp
+    core/ApplicationLocale.cpp
     core/CommandLineParser.cpp
     core/PrecompiledHeaderCommand.cpp
+    core/ActionCommand.cpp
     data/ReductionManager.cpp
+    data/StepTimeMap.cpp
+    data/PerformanceMetrics.cpp
     data/ModelReader.cpp
+    data/CompressedStepReader.cpp
     widgets/WaitCursorGuard.cpp
 )
 file(GLOB Resources
@@ -218,11 +260,15 @@ file(GLOB_RECURSE Docs
 )
 set(OTHER_FILES
     LICENSE
-    .github/workflows/release--deb-package--ubuntu24.04.yml
-    .github/workflows/release--deb-package-bundled--ubuntu24.04.yml
-    .github/workflows/release--app-image--ubuntu24.04.yml
     .github/workflows/release--app-image--all-in-one--ubuntu24.04.yml
     .github/workflows/windows-build.yml
+    .github/workflows/windows-mingw-all-in-one.yml
+    .github/workflows/doxygen-pages.yml
+    .github/workflows/test--build-and-run-tests--ubuntu24.04.yml
+    .github/workflows/static-analysis-cppcheck.yml
+    .github/workflows/static-analysis-flawfinder.yml
+    .github/workflows/static-analysis-clang-tidy.yml
+    .github/workflows/static-analysis-valgrind.yml
     .githooks/pre-commit
     .clang-format
 )
@@ -255,6 +301,7 @@ find_package(freetype QUIET)
 # The 'GUISupportQt' module internally calls find_package(Qt6),
 # so finding VTK first prevents duplicate Qt target definitions.
 find_package(VTK QUIET COMPONENTS
+    ChartsCore
     CommonColor
     CommonCore
     CommonDataModel
@@ -269,6 +316,7 @@ find_package(VTK QUIET COMPONENTS
     RenderingOpenGL2
     RenderingVolume
     RenderingVolumeOpenGL2
+    ViewsContext2D
     IOXML
     IOOggTheora
     GUISupportQt
@@ -318,6 +366,17 @@ add_executable(${PROJECT_NAME} MACOSX_BUNDLE
 
 if (ENABLE_WARNINGS)
     enable_project_warnings(${PROJECT_NAME})
+endif()
+
+oopencal_apply_optimization(${PROJECT_NAME})
+
+# The models compiled on the fly by the Viewer get the same optimization by default (see CompilationConfig.cpp).
+# It is also the value used for their precompiled header, so both stay identical.
+if(OOPENCAL_OPTIMIZATION_OPTIONS)
+    string(REPLACE ";" " " OOPENCAL_OPTIMIZATION_FLAGS_TEXT "${OOPENCAL_OPTIMIZATION_OPTIONS}")
+    target_compile_definitions(${PROJECT_NAME} PRIVATE
+        OOPENCAL_OPTIMIZATION_FLAGS="${OOPENCAL_OPTIMIZATION_FLAGS_TEXT}"
+    )
 endif()
 
 if (ENABLE_SANITIZERS)
@@ -475,38 +534,50 @@ else()
     message(FATAL_ERROR "argparse source directory not found. Ensure initial FetchContent download succeeded.")
 endif()
 
-# ============================================
-# Tiny Process Library (FetchContent)
-# ============================================
-FetchContent_Declare(
-    tiny_process_library
-    GIT_REPOSITORY https://gitlab.com/eidheim/tiny-process-library.git
-    GIT_TAG master
-    ${_UPDATE_ARGS}
-)
 
-FetchContent_MakeAvailable(tiny_process_library)
 
-FetchContent_GetProperties(tiny_process_library)
-if(tiny_process_library_SOURCE_DIR)
-    if(WIN32)
-        target_sources(${PROJECT_NAME} PRIVATE
-            ${tiny_process_library_SOURCE_DIR}/process.cpp
-            ${tiny_process_library_SOURCE_DIR}/process_win.cpp
+
+# ============================================
+# C-Blosc2 (FetchContent): reading `mode=compressed` output of OOpenCAL
+# ============================================
+# Only the Viewer executable needs it: the decompression lives in data/CompressedStepReader.cpp and plugins built
+# on the fly resolve it from the executable (see -rdynamic below), so they need neither headers nor library.
+# Use -DVIEWER_WITH_BLOSC2=OFF to build without it; mode=compressed then fails with a clear message.
+option(VIEWER_WITH_BLOSC2 "Support OOpenCAL mode=compressed (C-Blosc2)" ON)
+
+add_library(viewer_blosc2 INTERFACE)
+
+if(VIEWER_WITH_BLOSC2)
+    # Function scope: c-blosc2 has options named BUILD_TESTS / BUILD_EXAMPLES like this project, so its
+    # settings are plain variables visible only to that sub-project, not cache entries.
+    function(viewer_fetch_blosc2)
+        set(BUILD_STATIC ON)
+        set(BUILD_SHARED OFF)
+        set(BUILD_TESTS OFF)
+        set(BUILD_BENCHMARKS OFF)
+        set(BUILD_EXAMPLES OFF)
+        set(BUILD_FUZZERS OFF)
+        set(BUILD_PLUGINS OFF)
+        set(CMAKE_POSITION_INDEPENDENT_CODE ON)
+        FetchContent_Declare(
+            blosc2
+            GIT_REPOSITORY https://github.com/Blosc/c-blosc2.git
+            GIT_TAG        v3.3.5
+            ${_UPDATE_ARGS}
         )
-    else()
-        target_sources(${PROJECT_NAME} PRIVATE
-            ${tiny_process_library_SOURCE_DIR}/process.cpp
-        )
+        FetchContent_MakeAvailable(blosc2)
+    endfunction()
+
+    viewer_fetch_blosc2()
+
+    if(NOT TARGET blosc2_static)
+        message(FATAL_ERROR "C-Blosc2 target 'blosc2_static' not found. Ensure initial FetchContent download succeeded "
+                            "or configure with -DVIEWER_WITH_BLOSC2=OFF.")
     endif()
 
-    target_include_directories(${PROJECT_NAME} PRIVATE
-        ${tiny_process_library_SOURCE_DIR}
-    )
-else()
-    message(FATAL_ERROR "tiny_process_library source directory not found. Ensure initial FetchContent download succeeded.")
+    target_link_libraries(viewer_blosc2 INTERFACE blosc2_static)
+    target_compile_definitions(viewer_blosc2 INTERFACE OOPENCAL_VIEWER_WITH_BLOSC2)
 endif()
-
 
 # ============================================
 # Linking
@@ -526,7 +597,7 @@ target_link_libraries(${PROJECT_NAME} PRIVATE
     # VTK:
     ${VTK_LIBRARIES}
     # other:
-    tiny-process-library
+    viewer_blosc2
 )
 
 # Export symbols for plugins to use (Unix-like systems only)
@@ -535,9 +606,17 @@ if(NOT WIN32)
     target_link_options(${PROJECT_NAME} PRIVATE -rdynamic)
 endif()
 
+# MinGW-w64: the same need, but a PE DLL (a model plugin compiled at run time) can only be linked against an import library, so
+# the executable has to export its symbols and to produce libOOpenCal-Viewer.dll.a (CMake does it for ENABLE_EXPORTS).
+# See scripts/windows-mingw/ and .github/workflows/windows-mingw-all-in-one.yml
+if(MINGW)
+    set_target_properties(${PROJECT_NAME} PROPERTIES ENABLE_EXPORTS ON)
+    target_link_options(${PROJECT_NAME} PRIVATE -Wl,--export-all-symbols)
+endif()
+
 vtk_module_autoinit(
     TARGETS ${PROJECT_NAME}
-    MODULES VTK::GUISupportQt VTK::IOLegacy VTK::RenderingVolumeOpenGL2
+    MODULES VTK::GUISupportQt VTK::IOLegacy VTK::RenderingVolumeOpenGL2 VTK::RenderingContextOpenGL2
 )
 
 # ============================================
@@ -660,9 +739,6 @@ endif()
 # Development tools:
 # ============================================
 
-# Export compile_commands.json for tooling (clang-tidy, cppcheck, IWYU, etc.)
-set(CMAKE_EXPORT_COMPILE_COMMANDS ON)
-
 # include-what-you-use (IWYU)
 find_program(IWYU_PATH NAMES include-what-you-use iwyu)
 
@@ -764,8 +840,14 @@ foreach(f ${Sources} ${Headers})
         continue()
     endif()
 
+    # Exclude vendored OOpenCAL checkout (deps/) and deprecated visualizer sources
+    if (_fpath MATCHES ".*/deps/.*" OR
+        _fpath MATCHES ".*/visualizer_deprecated/.*")
+        continue()
+    endif()
+
     # Exclude explicit libraries that sometimes appear outside _deps
-    if (_fpath MATCHES ".*/argparse(/|$).*" OR _fpath MATCHES ".*/inih(/|$).*")
+    if (_fpath MATCHES ".*/argparse(/|$).*" OR _fpath MATCHES ".*/inih(/|$).*" OR _fpath MATCHES ".*/tiny_process(/|$).*")
         continue()
     endif()
 
@@ -812,23 +894,25 @@ find_program(CLANG_TIDY NAMES clang-tidy)
 if (CLANG_TIDY)
     message(STATUS "Adding command: clang_tidy (Project-full, system headers disabled)")
 
-    if (FILTERED_FILES)
-        # Quote file paths to avoid issues with spaces or special characters
-        set(FILTERED_FILES_QUOTED "")
-        foreach(f ${FILTERED_FILES})
-            list(APPEND FILTERED_FILES_QUOTED "\"${f}\"")
-        endforeach()
+    # clang-tidy accepts translation units only. Headers are not in compile_commands.json,
+    # so when passed directly they are parsed with bare flags (no Qt/VTK include paths)
+    # and fail with "file not found". Headers are still checked through --header-filter
+    # whenever a .cpp includes them.
+    set(TIDY_SOURCES ${FILTERED_FILES})
+    list(FILTER TIDY_SOURCES INCLUDE REGEX "\\.cpp$")
+
+    if (TIDY_SOURCES)
+        string(REPLACE ";" " " TIDY_SOURCES_STR "${TIDY_SOURCES}")
+        set(TIDY_HEADER_FILTER
+            "^${CMAKE_SOURCE_DIR}/((config|core|data|examples|plugins|visualiser|visualiserProxy|widgets)/|mainwindow\\.h$)")
+        set(TIDY_REPORT "${CMAKE_BINARY_DIR}/clang-tidy-report.txt")
 
         add_custom_target(clang_tidy
             DEPENDS ${PROJECT_NAME}
-            COMMAND ${CLANG_TIDY}
-                "-p=${CMAKE_BINARY_DIR}"
-                "--system-headers=false"
-                "--header-filter=^${CMAKE_SOURCE_DIR}"
-                ${FILTERED_FILES_QUOTED}
+            COMMAND bash -c "set -o pipefail; '${CLANG_TIDY}' -p='${CMAKE_BINARY_DIR}' --system-headers=false --header-filter='${TIDY_HEADER_FILTER}' ${TIDY_SOURCES_STR} 2>&1 | tee '${TIDY_REPORT}'"
             WORKING_DIRECTORY ${CMAKE_SOURCE_DIR}
-            COMMENT "Running clang-tidy (Project-full) on project sources (system headers disabled)"
-            USES_TERMINAL
+            COMMENT "Running clang-tidy on project sources (system headers disabled)"
+            VERBATIM
         )
     else()
         message(WARNING "clang_tidy: no project files to analyze (FILTERED_FILES is empty)")
@@ -846,13 +930,13 @@ if (FLAWFINDER_TOOL)
     message(STATUS "Adding command: flawfinder (project-only)")
 
     if (FILTERED_FILES)
+        string(REPLACE ";" " " FLAWFINDER_FILES_STR "${FILTERED_FILES}")
+        set(FLAWFINDER_REPORT "${CMAKE_BINARY_DIR}/flawfinder-report.txt")
         add_custom_target(flawfinder
-            COMMAND ${FLAWFINDER_TOOL}
-                --quiet --dataonly --nolink --columns --context --singleline --minlevel=0
-                ${FILTERED_FILES}
+            COMMAND bash -c "set -o pipefail; '${FLAWFINDER_TOOL}' --quiet --dataonly --nolink --columns --context --singleline --minlevel=0 ${FLAWFINDER_FILES_STR} 2>&1 | tee '${FLAWFINDER_REPORT}'"
             WORKING_DIRECTORY ${CMAKE_SOURCE_DIR}
             COMMENT "Running flawfinder on project sources (excluding vendor/_deps/Qt-generated)"
-            USES_TERMINAL
+            VERBATIM
         )
     else()
         message(WARNING "flawfinder: no project files to analyze (FILTERED_FILES is empty)")
@@ -880,6 +964,8 @@ if (CPPCHECK)
         "-i${CMAKE_SOURCE_DIR}/vendor"
         "-i${CMAKE_SOURCE_DIR}/3rd-party"
         "-i${CMAKE_SOURCE_DIR}/contrib"
+        "-i${CMAKE_SOURCE_DIR}/deps"
+        "-i${CMAKE_SOURCE_DIR}/visualizer_deprecated"
         "-i${CMAKE_SOURCE_DIR}/tests"
         "-i${CMAKE_SOURCE_DIR}/test"
         # skip Qt generated (some may live in source tree)
@@ -888,18 +974,13 @@ if (CPPCHECK)
         "-i${CMAKE_SOURCE_DIR}/qrc_*"
     )
 
+    string(REPLACE ";" " " CPPCHECK_EXCLUDES_STR "${CPPCHECK_EXCLUDES}")
+    # cppcheck writes XML to stderr; keep it in the report file for the artifact upload
     add_custom_target(cppcheck
-        COMMAND ${CPPCHECK}
-            --project=${CMAKE_BINARY_DIR}/compile_commands.json
-            --force
-            --enable=warning,performance,unusedFunction,style,information
-            --template=gcc
-            --inline-suppr
-            --suppress=missingIncludeSystem
-            ${CPPCHECK_EXCLUDES}
+        COMMAND bash -c "'${CPPCHECK}' --project='${CMAKE_BINARY_DIR}/compile_commands.json' --force --enable=warning,performance,unusedFunction,style,information --xml --xml-version=2 --inline-suppr --suppress=missingIncludeSystem --library=qt --library=posix '--suppress=*:${CMAKE_BINARY_DIR}/*' '--suppress=*:${CMAKE_SOURCE_DIR}/deps/*' ${CPPCHECK_EXCLUDES_STR} 2> '${CMAKE_BINARY_DIR}/cppcheck-report.xml'"
         WORKING_DIRECTORY ${CMAKE_BINARY_DIR}
         COMMENT "Running cppcheck (project) with excludes for vendor/_deps/Qt-generated"
-        USES_TERMINAL
+        VERBATIM
     )
 else()
     message(STATUS "cppcheck not found: skipping cppcheck target")
@@ -917,27 +998,17 @@ if (VALGRIND_TOOL)
     if (WIN32)
         message(WARNING "Valgrind is not supported on Windows: skipping valgrind target")
     else()
-        # Binary output path depends on configuration type (Debug/Release)
-        # Use generator expression to select correct one at runtime
-        set(PROJECT_EXECUTABLE "$<TARGET_FILE:${PROJECT_NAME}>")
+        # Runs every unit-test binary under valgrind (scripts/run-valgrind-tests.sh).
+        # The GUI application is not used: it needs a display and takes no test arguments.
+        set(VALGRIND_REPORT "${CMAKE_BINARY_DIR}/valgrind-report.txt")
 
-        # Allow passing custom arguments to valgrind run
-        set(VALGRIND_ARGS "" CACHE STRING "Arguments passed to ${PROJECT_NAME} during valgrind run")
-
-        # Add the target
         add_custom_target(valgrind
             DEPENDS ${PROJECT_NAME}
-            COMMAND ${VALGRIND_TOOL}
-                --leak-check=full
-                --show-leak-kinds=all
-                --track-origins=yes
-                --num-callers=20
-                --error-exitcode=1
-                --suppressions=${CMAKE_SOURCE_DIR}/valgrind.supp
-                ${PROJECT_EXECUTABLE} ${VALGRIND_ARGS}
+            COMMAND bash "${CMAKE_SOURCE_DIR}/scripts/run-valgrind-tests.sh"
+                "${CMAKE_BINARY_DIR}" "${VALGRIND_TOOL}" "${VALGRIND_REPORT}"
             WORKING_DIRECTORY ${CMAKE_SOURCE_DIR}
-            COMMENT "Running valgrind to check for memory leaks and invalid accesses"
-            USES_TERMINAL
+            COMMENT "Running unit tests under valgrind (memory leaks and invalid accesses)"
+            VERBATIM
         )
     endif()
 else()
@@ -952,6 +1023,7 @@ option(BUILD_EXAMPLES "Build example plugin demo" ON)
 if (BUILD_EXAMPLES)
     message(STATUS "Building example plugins (BUILD_EXAMPLES=ON)")
     add_subdirectory(examples/custom_model_plugin)
+    add_subdirectory(examples/trajectory_export_plugin)
 else()
     message(STATUS "Skipping example plugins (BUILD_EXAMPLES=OFF)")
 endif()

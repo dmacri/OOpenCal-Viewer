@@ -4,22 +4,28 @@
 
 #pragma once
 
+#include <functional>
+#include <optional>
+#include <string>
 #include <QMouseEvent>
+#include <QPoint>
 #include <QTimer>
 #include <QToolTip>
 
 #include <QVTKOpenGLNativeWidget.h>
-#include <vtkAxesActor.h>
+#include <vtkCameraOrientationWidget.h>
 #include <vtkDataSet.h>
 #include <vtkNamedColors.h>
-#include <vtkOrientationMarkerWidget.h>
 #include <vtkRenderer.h>
 #include <vtkSmartPointer.h>
 #include <vtkTextMapper.h>
 
+#include "core/BenchmarkStatistics.h"
 #include "core/types.h"
+#include "data/StepTimeMap.h"
 #include "visualiserProxy/ISceneWidgetVisualizer.h"
 #include "visualiserProxy/SceneWidgetVisualizerFactory.h"
+#include "widgets/CameraPivotMath.h"
 #include "widgets/GridWorldMapping.h"
 #include "widgets/RulerAxisActor2D.h"
 
@@ -82,6 +88,12 @@ public:
      * Call this before loading a new configuration file. */
     void clearScene();
 
+    /** @brief Drop the current visualizer and forget the current model.
+     *
+     * Must be called before a plugin that the current visualizer comes from is unloaded
+     * (e.g. when the same model is compiled again). Clears the scene as well. */
+    void releaseVisualizer();
+
     /** @brief Load a new configuration file and reinitialize the scene.
      * 
      * @param configFileName Path to the new configuration file
@@ -133,6 +145,23 @@ public:
     void setToolTipEnabled(bool enabled);
 
     /// @brief Get the current tooltip enabled state
+    /** @brief Choose how the simulated time is written under the step number.
+     *  @param pretty true: `1 d 2 h 3 min 4 s` (seconds roll over to minutes, hours and days),
+     *                false: plain seconds `93784 s`
+     *  @note Has an effect only when the model provides a time file (see StepTimeMap). */
+    void setPrettyTimeFormat(bool pretty);
+
+    bool getPrettyTimeFormat() const
+    {
+        return prettyTimeFormat;
+    }
+
+    /// @brief Mapping step -> simulated time of the loaded model (not available when the model has no `*-time.txt` file)
+    const StepTimeMap& getStepTimeMap() const
+    {
+        return stepTimeMap;
+    }
+
     bool getToolTipEnabled() const
     {
         return toolTipEnabled;
@@ -163,8 +192,28 @@ public:
     /// @brief Return from an axis-aligned cross-section to the complete 3D volume.
     void setNative3DVolumeView();
 
+    /** @brief Pull the Z planes of a native 3D volume apart.
+     *
+     *  Inserts @p gapPlanes empty planes between every two neighbouring Z planes, so that the lower
+     *  planes (e.g. the subsurface) are not hidden by the upper ones. Applied immediately in the
+     *  volume view; in a cross-section view it is remembered and applied when the volume is shown again.
+     *  @param gapPlanes 0 (planes touch each other) up to VolumeZSpacing::maxGapPlanes */
+    void setNative3DVolumeZGap(int gapPlanes);
+
+    /// @brief Number of empty planes currently inserted between neighbouring Z planes of the volume.
+    int native3DVolumeZGap() const;
+
     /// @brief Return true while a native 3D cross-section is displayed.
     bool isNative3DSliceView() const;
+
+    /// @brief Return true while the XY plane (fixed Z) of a native 3D model is displayed.
+    bool isNative3DXYSliceView() const;
+
+    /** @brief Redraw the displayed plane after the substates checked in the dock changed (issue #171).
+     *
+     *  In the XY plane the checked substates are its height: the plane is drawn as a 3D height surface seen with
+     *  the 3D camera. Without any of them it is the flat plane seen from above. Does nothing outside a plane view. */
+    void updateNative3DSliceElevation();
 
     /// @brief Return true when a 2D model is currently visualized as a 3D height field.
     bool is3DSubstateSurface() const;
@@ -189,13 +238,38 @@ public:
 
     /// @brief Set cell rendering mode (high quality vs fast point-based)
     /// @param useCellRendering If true, uses cell-based rendering (better quality); if false, uses point-based (faster)
+    /// @note Shortcut for setGridRenderingMode(Cells / Points)
     void setUseCellRendering(bool useCellRendering);
 
     /// @brief Get the current cell rendering mode
+    /// @return true only for GridRenderingMode::Cells
     bool getUseCellRendering() const
     {
-        return useCellRendering;
+        return gridRenderingMode == GridWorldMapping::GridRenderingMode::Cells;
     }
+
+    /// @brief Set how the grid of the flat (2D) view is drawn: Points, Cells or Texture (see GridWorldMapping::GridRenderingMode)
+    /// @note No render update is triggered here - the caller refreshes the visualization
+    void setGridRenderingMode(GridWorldMapping::GridRenderingMode mode);
+
+    /// @brief Get the requested grid rendering mode (Texture is drawn as Cells for grids that are too large for a texture)
+    GridWorldMapping::GridRenderingMode getGridRenderingMode() const
+    {
+        return gridRenderingMode;
+    }
+
+    /// @brief The rendering mode that is really used for the loaded grid (Texture falls back to Cells for a grid that is too large)
+    GridWorldMapping::GridRenderingMode effectiveGridRenderingMode() const;
+
+    /// @brief Shows the given step like the user would do, but synchronously, and measures the phases (--benchmark).
+    /// @details Unlike selectedStepParameter() it does not process the events of the application and it waits until the GPU
+    ///          has finished drawing, so the returned times do not depend on the timer of the playback nor on vsync
+    ///          (the swap interval is set to 0 by main() when --benchmark is used).
+    /// @return times of reading the step, colouring the cells, the rest of the VTK update and rendering
+    Benchmark::StepTimes benchmarkStep(StepIndex step);
+
+    /// @brief Name of the OpenGL renderer (the graphics card or e.g. "llvmpipe" for software rendering), empty if unknown
+    QString glRendererName();
 
     /// @brief Set camera roll (rotation around X axis) in degrees
     void setCameraRoll(double angle);
@@ -323,6 +397,17 @@ public:
      * @param callData     Additional event-specific data (unused). */
     static void cameraCallbackFunction(vtkObject* caller, long unsigned int eventId, void* clientData, void* callData);
 
+    /** @brief Callback for the events of the interactive axes gizmo (cameraOrientationWidget).
+     *
+     * Keeps the rotation pivot at the scene centre while the gizmo is dragged and publishes the new
+     * Roll/Pitch/Yaw, so the angle sliders move together with the gizmo.
+     *
+     * @param caller       The vtkCameraOrientationWidget.
+     * @param eventId      StartInteractionEvent, InteractionEvent or EndInteractionEvent.
+     * @param clientData   Pointer to user data (the owning SceneWidget instance).
+     * @param callData     Additional event-specific data (unused). */
+    static void cameraOrientationWidgetCallback(vtkObject* caller, long unsigned int eventId, void* clientData, void* callData);
+
 signals:
     /** @brief Signal emitted when step number is changed using keyboard keys (sent from method keypressCallbackFunction)
      *  @param stepNumber The new step number */
@@ -331,6 +416,11 @@ signals:
     /** @brief Signal emitted when total number of steps is read from config file.
      *  @param totalSteps Total number of steps available */
     void totalNumberOfStepsReadFromConfigFile(StepIndex totalSteps);
+
+    /** @brief Signal emitted when the optional file with the simulated time of the steps exists, but can not be understood.
+     *  The viewer then shows the step number only.
+     *  @param message Description of the problem (with the line number) */
+    void stepTimeFileInvalid(const QString& message);
 
     /** @brief Signal emitted when available steps are read from config file.
      *  @param availableSteps Vector of available step numbers */
@@ -401,11 +491,17 @@ protected:
     /// @param filename Path to the configuration file
     void readSettingsFromConfigFile(const std::string& filename);
 
+    /// @brief Reads the optional `<output_file_name>-time.txt` (needs settingParameter->outputFileName to be set)
+    void loadStepTimeMap();
+
     /// @brief Sets up the VTK scene, it is called when reading config file
     void setupVtkScene();
 
-    /// @brief Sets up the orientation axes widget
+    /// @brief Sets up the interactive orientation axes widget (hidden until 3D mode is entered)
     void setupAxesWidget();
+
+    /// @brief Reads the camera orientation into the cached Roll/Pitch/Yaw and emits cameraOrientationChanged()
+    void publishCameraOrientation();
 
     /// @brief Sets up the 2D ruler axes
     void setup2DRulerAxes();
@@ -506,6 +602,24 @@ protected:
     /// @brief Returns part of ToolTip for specific position (it contains cell value with substates)
     QString cellValueAtThisPositionAsText() const;
 
+    /** @brief Returns part of ToolTip with the cell value and the substates of a cell, whatever way it was picked.
+     *  @param valueOf returns the string encoding of the cell for a substate name (nullptr: the default value) */
+    QString cellValuesAsText(const std::function<std::string(const char*)>& valueOf) const;
+
+    /** @brief Whether the complete volume of a native 3D model is displayed (not a cross-section of it).
+     *
+     *  The volume is not a polygonal actor, so its cells are picked with the view ray (see pickVolumeCell()). */
+    bool isNative3DVolumeDisplayed() const;
+
+    /** @brief Cell of the displayed 3D volume under a display position.
+     *  @param vtkX X of the cursor in VTK display coordinates (origin: bottom-left)
+     *  @param vtkY Y of the cursor in VTK display coordinates (origin: bottom-left)
+     *  @return the first visible cell along the view ray, nothing if the cursor is not over any of them */
+    std::optional<GridCellIndex> pickVolumeCell(int vtkX, int vtkY) const;
+
+    /// @brief Shows (or hides) the ToolTip with the coordinates and the values of the volume cell under the cursor
+    void updateVolumeToolTip(const QPoint& lastMousePos);
+
     /** @brief Convert world coordinates to grid indices.
      * 
      * Converts VTK world coordinates to grid row and column indices.
@@ -552,8 +666,8 @@ protected:
 
     /** @brief World extent of the flat (2D) scene, to which the lines between the nodes are fitted.
      *
-     *  The grid is drawn with one quad per cell (useCellRendering) or with one point per cell; the second
-     *  one ends one unit earlier on the right and at the top (see GridWorldMapping::pointGridBounds()). */
+     *  The grid is drawn with one quad per cell (Cells and Texture modes) or with one point per cell (Points);
+     *  the last one ends one unit earlier on the right and at the top (see GridWorldMapping::pointGridBounds()). */
     GridWorldMapping::Bounds2D flatSceneBounds() const;
 
     /** @brief Converts VTK world coordinates to display/pixel coordinates shown to users.
@@ -608,8 +722,22 @@ protected:
      * @param event The mouse event */
     void mousePressEvent(QMouseEvent* event) override;
 
+    /** @brief Handle mouse release events: a click in the complete 3D volume shows the substates of the cell.
+     *
+     *  The volume is rotated with the left button, so (unlike in the flat view) the cell is not taken on
+     *  the press but on the release, and only when the cursor has not been dragged in between.
+     *
+     *  @param event The mouse event */
+    void mouseReleaseEvent(QMouseEvent* event) override;
+
     /// @brief Returns color substate infos
     std::vector<const SubstateInfo*> getColorSubstateInfos();
+
+    /** @brief Substates to draw in the volume of a native 3D model, the one on top of the panel first.
+     *
+     *  These are the substates checked with "Show in 3D volume" which can be drawn (Min and Max set).
+     *  Empty for a model which is not a native 3D model. */
+    std::vector<const SubstateInfo*> getNative3DVolumeSubstateInfos() const;
 
     /// @brief Get active 3D altitude substate infos in dock display order (top-to-bottom).
     std::vector<const SubstateInfo*> get3DSubstateInfosTopToBottom() const;
@@ -649,8 +777,13 @@ protected:
     /// @brief Flat scene background visibility state (shown in 3D mode)
     bool flatSceneBackgroundVisible = true;
 
-    /// @brief Cell rendering mode (true = high quality cell-based, false = fast point-based)
-    bool useCellRendering = false;
+    /// @brief How the flat (2D) grid is drawn: points (blurred), cells (sharp, slower) or texture (sharp, fastest)
+    GridWorldMapping::GridRenderingMode gridRenderingMode = GridWorldMapping::defaultRenderingMode;
+
+    /// @brief Milliseconds spent reading the files in the last loadAndUpdateVisualizationForCurrentStep()
+    double lastStepReadMs = 0.0;
+    /// @brief Milliseconds spent refreshing the visualization (colours and VTK) in the last loadAndUpdateVisualizationForCurrentStep()
+    double lastStepRefreshMs = 0.0;
 
     /// @brief Name of the topmost substate field currently used for 3D visualization (empty if none)
     std::string activeSubstateFor3D;
@@ -660,6 +793,9 @@ protected:
 
     /// @brief Names of the substate fields currently used for 2D visualization (empty if using default)
     std::vector<std::string> activeSubstatesForColorring;
+
+    /// @brief Draw the XY plane of a native 3D model as a height surface and switch to the 3D camera when needed.
+    void showNative3DSliceAsHeightSurface(bool resetCamera);
 
     /// @brief Cross-section state for a 2D model rendered as a 3D substate surface.
     bool substateSliceEnabled = false;
@@ -685,6 +821,12 @@ protected:
      *         the cursor was above the grid but not above the surface. Reset together with m_lastMousePickedGrid. */
     bool m_lastMouseOnBasePlane = false;
 
+    /** @brief Cell of the 3D volume under the cursor (set by the last mouse move, only in the complete 3D volume view). */
+    std::optional<GridCellIndex> m_lastVolumeCell;
+
+    /** @brief Position of the left button press in the complete 3D volume view, to tell a click from a rotation. */
+    std::optional<QPoint> m_volumePressPosition;
+
     /// @brief VTK renderer for the scene: This renderer is responsible for rendering the 3D scene.
     vtkNew<vtkRenderer> renderer;
 
@@ -708,15 +850,45 @@ protected:
     /// @brief Text mapper for step display: This text mapper is responsible for rendering the step number in the scene.
     vtkNew<vtkTextMapper> singleLineTextStep;
 
+    /// @brief Text mapper for the simulated time shown under the step number (smaller font than the step).
+    vtkNew<vtkTextMapper> singleLineTextTime;
+
+    /// @brief Actor of the step number text (needed to place the time text under it); null until the scene is rendered
+    vtkSmartPointer<vtkActor2D> stepTextActor;
+
+    /// @brief Actor of the time text; null until the scene is rendered, hidden when the model has no time file
+    vtkSmartPointer<vtkActor2D> timeTextActor;
+
+    /// @brief Simulated time of the steps of the loaded model (optional file `<output_file_name>-time.txt`)
+    StepTimeMap stepTimeMap;
+
+    /// @brief Whether the time is shown as "1 d 2 h 3 min 4 s" (true) or as plain seconds (false)
+    bool prettyTimeFormat = true;
+
+    /// @brief Text of the time line for the current step, e.g. "Time: 1 h 0 min 0.0 s", "Time: n/a" when the file does
+    ///        not list the step; empty when the model has no time file
+    std::string timeLineForCurrentStep() const;
+
+    /// @brief Puts the time of the current step into the time text (and hides it when the model has no time file).
+    ///        Does not trigger rendering.
+    void updateTimeText();
+
     /// @brief Rotation pivot in world coordinates: the scene centre (see updateCameraPivotFromBounds()).
     /// The focal point moves on zoom and pan; the pivot does not.
     std::array<double, 3> cameraPivot{ 0.0, 0.0, 0.0 };
 
-    /// @brief Axes actor for showing coordinate system orientation
-    vtkNew<vtkAxesActor> axesActor;
+    /// @brief Interactive XYZ axes gizmo in the corner (3D mode only).
+    /// Dragging it rotates the camera, clicking an axis end snaps the view to that axis. Every change is
+    /// reported through cameraOrientationChanged(), so the Roll/Pitch/Yaw sliders follow it.
+    vtkNew<vtkCameraOrientationWidget> cameraOrientationWidget;
 
-    /// @brief Orientation marker widget for displaying axes in corner
-    vtkNew<vtkOrientationMarkerWidget> axesWidget;
+    /// @brief Camera pose before the latest step of a drag on cameraOrientationWidget.
+    /// The widget turns the camera around its focal point; the pose is used to move the camera so that
+    /// the rotation orbits cameraPivot (the scene centre) instead, as mouse rotation does.
+    std::optional<CameraPivotMath::CameraPose> orientationWidgetPose;
+
+    /// @brief True once the observers of cameraOrientationWidget are registered (setupVtkScene() runs per model)
+    bool orientationWidgetObserversAdded{};
 
     /// @brief 2D ruler axes for showing scale in 2D mode (X and Y axes)
     vtkNew<RulerAxisActor2D> rulerAxisX;

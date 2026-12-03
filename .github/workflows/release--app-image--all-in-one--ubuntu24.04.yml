@@ -5,7 +5,9 @@ on:
     branches:
       - '**'
   release:
-    types: [created]
+    # "published" (and not "created"): it fires both when a release is published at once and when a saved draft is published
+    # later, while "created" does not fire for the second case, so a release made from a draft got no files at all
+    types: [published]
 
 env:
   PROJECT_NAME: OOpenCal-Viewer
@@ -13,6 +15,8 @@ env:
 jobs:
   build:
     runs-on: ubuntu-24.04
+    permissions:
+      contents: write   # attaching the AppImage to a release (the default token of the repository may be read-only)
 
     steps:
       ################### checkout & dependencies ###################
@@ -342,6 +346,15 @@ jobs:
           cp -r ${QT_PLUGINS}/xcbglintegrations AppDir/usr/plugins/ 2>/dev/null || true
           cp -r ${QT_PLUGINS}/imageformats AppDir/usr/plugins/ 2>/dev/null || true
 
+          # qt.conf next to the executable: makes Qt look for plugins only inside the AppImage (relative to usr/bin),
+          # never in the plugin directory of the machine which runs it
+          cat > AppDir/usr/bin/qt.conf << 'QTCONF'
+          [Paths]
+          Prefix = ..
+          Plugins = plugins
+          Libraries = lib
+          QTCONF
+
       - name: "Diagnostics of ldd clang++"
         run: |
           echo "System clang++:"
@@ -491,8 +504,16 @@ jobs:
           export C_INCLUDE_PATH="${CLANG_RESOURCE_INCLUDE}:${HERE}/compiler/include/x86_64-linux-gnu:${HERE}/compiler/include:${C_INCLUDE_PATH}"
 
           # Qt configuration
+          # Use ONLY the Qt plugins bundled in the AppImage. The bundled Qt has the plugin directory of the build
+          # machine compiled in (/usr/lib/x86_64-linux-gnu/qt5/plugins); on the user's machine that directory holds
+          # plugins (KDE platform theme, Breeze style, ...) built against a different Qt patch version, and loading
+          # them gives "Cannot mix incompatible Qt library (5.15.17) with this library (5.15.13)" and a crash.
+          # usr/bin/qt.conf (created in the step "Copy Qt libraries") points Qt at the bundled plugins; the variables below do the same for
+          # Qt versions which ignore it, and the host platform theme / style integration is switched off.
           export QT_PLUGIN_PATH="${HERE}/usr/plugins"
           export QT_QPA_PLATFORM_PLUGIN_PATH="${HERE}/usr/plugins/platforms"
+          unset QT_QPA_PLATFORMTHEME
+          unset QT_STYLE_OVERRIDE
 
           # Disable Qt's automatic high DPI scaling
           export QT_AUTO_SCREEN_SCALE_FACTOR=0
@@ -581,3 +602,21 @@ jobs:
         uses: softprops/action-gh-release@v2
         with:
           files: ${{ env.PROJECT_NAME }}-x86_64-allin.AppImage
+          fail_on_unmatched_files: true
+
+      - name: Check that the file is attached to the release
+        if: github.event_name == 'release'
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG_NAME: ${{ github.event.release.tag_name }}
+          EXPECTED_ASSET: ${{ env.PROJECT_NAME }}-x86_64-allin.AppImage
+        run: |
+          # Fails the job (and so the release gets a red cross) when the upload above did not leave the file in the release
+          assets=$(gh release view "$TAG_NAME" --repo "${{ github.repository }}" --json assets --jq '.assets[].name')
+          echo "Files attached to release $TAG_NAME:"
+          echo "$assets"
+          if ! grep -Fxq "$EXPECTED_ASSET" <<< "$assets"; then
+            echo "::error::$EXPECTED_ASSET is not attached to release $TAG_NAME"
+            exit 1
+          fi

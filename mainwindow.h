@@ -8,6 +8,7 @@
 #include <QTimer>
 #include <memory>
 #include "core/types.h"
+#include "widgets/GridWorldMapping.h"
 
 namespace Ui
 {
@@ -17,6 +18,7 @@ class MainWindow;
 class QPushButton;
 class QSlider;
 class QActionGroup;
+class ActionsMenu;
 class ReductionManager;
 class Config;
 class CommandLineParser;
@@ -35,6 +37,11 @@ public:
     ~MainWindow();
 
     void applyCommandLineOptions(const CommandLineParser& cmdParser);
+
+    /// @brief Set how the grid of the flat view is drawn and select it in Settings -> Rendering.
+    /// @details It does not redraw the scene, so it can be used before a model is loaded (--renderingMode):
+    ///          the model is then drawn in this mode from the beginning.
+    void setGridRenderingMode(GridWorldMapping::GridRenderingMode mode);
     void loadModelFromDirectory(const QString& modelDirectory, bool forceCompilation=false);
     
     /// @brief Load model data using an existing model from the system
@@ -81,10 +88,21 @@ private slots: // menu actions
     void onColorSettingsRequested();
     void onCompilationSettingsRequested();
     void onPerformanceSettingsRequested();
-    void onCellRenderingToggled(bool checked);
-    void syncCellRenderingCheckbox();
+    /// @brief Settings -> Number Locale: choose the locale of the numbers which the models read and write
+    void onLocaleSettingsRequested();
+    /// @brief The user picked a rendering mode in Settings -> Rendering: set it and redraw the scene
+    void onRenderingModeSelected(GridWorldMapping::GridRenderingMode mode);
+    /// @brief Select in Settings -> Rendering the mode which the scene widget uses
+    void syncRenderingModeMenu();
+
+    /// @brief --benchmark: shows the steps from the current one to the last one, one after another and without any delay,
+    ///        and prints how long reading, colouring and rendering them took (see Benchmark::StepTimes)
+    /// @return exit code of the application: 0 when the measurement was made, 1 when there is nothing to measure
+    int runBenchmark();
     void onPausePlaybackOnRotationToggled(bool checked);
     void onToolTipToggled(bool checked);
+    void onPrettyTimeFormatToggled(bool checked);
+    void onStepTimeFileInvalid(const QString& message);
     void syncToolTipCheckbox();
 
     // Help submenu:
@@ -102,8 +120,13 @@ private slots: // menu actions
     void onCameraInteractionFinished();
     void syncCameraSliders();
     void onCrossSectionControlsToggled(bool checked);
+
+    /// @brief Check the 2D / 3D mode action that matches the scene and show the camera controls when they are needed.
+    void syncViewModeActionsWithScene();
     void onSliceViewChanged(int viewIndex);
     void onSliceChanged(int fixedIndex);
+    /// Pull the Z planes of a native 3D volume apart (empty planes between them).
+    void onVolumeZGapChanged(int gapPlanes);
 
     void onUse3dStateChanged(const std::string& fieldName, bool checked);
     void onUse3dSubstateOrderChanged();
@@ -180,11 +203,16 @@ private:
     void enterNoConfigurationFileMode();
 
     void updateSubstateDockeWidget();
+
+    /// @brief Adds "Substate parameters" to the View menu, to show the panel without clicking a cell
+    void createSubstatesPanelAction();
     void switchToModel(const QString &modelName);
     void recreateModelMenuActions();
     void createViewModeActionGroup();
     void updateCameraControlsVisibility();
     void updateSliceControls(bool resetSelection = false);
+    /// Shows the "Z spacing" control for native 3D models and enables it in the Volume view only.
+    void updateZGapControls();
     void synchronizeViewModeWithLoadedModel();
 
     /// @brief Clear all active substates (2D and 3D)
@@ -233,6 +261,7 @@ private:
     bool playbackPausedForCamera = false;
     static constexpr int CAMERA_RESUME_DELAY_MS = 300;
     QActionGroup *modelActionGroup = nullptr;
+    ActionsMenu *actionsMenu = nullptr; ///< menu with the actions of plugins (plugins/ActionApi.h)
     std::unique_ptr<ReductionManager> reductionManager;
 
     StepIndex currentStep;

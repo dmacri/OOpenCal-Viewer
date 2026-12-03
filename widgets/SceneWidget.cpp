@@ -2,12 +2,14 @@
  * @brief Implementation of the SceneWidget class for 3D visualization. */
 
 #include <iostream> // std::cout
-#include <clocale>
 #include <algorithm>
+#include <chrono>
 #include <cmath> // std::isfinite
 #include <filesystem>
 #include <string>
 #include <QApplication>
+#include <QOpenGLContext>
+#include <QOpenGLFunctions>
 #include "core/directoryConstants.h"
 #include "widgets/WaitCursorGuard.h"
 #include <vtkCallbackCommand.h>
@@ -15,8 +17,7 @@
 #include <vtkInteractorStyleTrackballCamera.h>
 #include <vtkCamera.h>
 #include <vtkNamedColors.h>
-#include <vtkOrientationMarkerWidget.h>
-#include <vtkAxesActor.h>
+#include <vtkCameraOrientationRepresentation.h>
 #include <vtkAxisActor2D.h>
 #include <vtkProperty.h>
 #include <vtkProperty2D.h>
@@ -36,10 +37,13 @@
 #include "config/ConfigConstants.h"
 #include "visualiser/Line.h"
 #include "visualiser/Visualizer.hpp"
+#include "data/SimulationHeader.h"
 #include "visualiser/SettingParameter.h"
+#include "visualiser/VolumeZSpacing.h"
 #include "widgets/ColorSettings.h"
 #include "widgets/GridWorldMapping.h"
 #include "widgets/NumberFormatting.h"
+#include "widgets/TimeFormatting.h"
 #include "widgets/SubstatesDockWidget.h"
 #include "widgets/CustomInteractorStyle.h"
 #include "widgets/CameraPivotMath.h"
@@ -57,7 +61,7 @@ public:
     void clearStage() override {}
     void readStepsOffsetsForAllNodesFromFiles(int, int, int, const std::string&) override {}
     void readStageStateFromFilesForStep(SettingParameter*, Line*) override {}
-    void drawWithVTK(int, int, vtkSmartPointer<vtkRenderer>, vtkSmartPointer<vtkActor>, const std::vector<const SubstateInfo*>&, bool) override {}
+    void drawWithVTK(int, int, vtkSmartPointer<vtkRenderer>, vtkSmartPointer<vtkActor>, const std::vector<const SubstateInfo*>&, GridWorldMapping::GridRenderingMode) override {}
     void refreshWindowsVTK(int, int, vtkSmartPointer<vtkActor>, const std::vector<const SubstateInfo*>&) override {}
     void setNative3DSlice(GridSliceAxis, int) override {}
     void clearNative3DSlice() override {}
@@ -98,57 +102,6 @@ public:
         return {};
     }
 };
-
-/** @brief Checks if the given directory already contains data files matching the output name pattern
- *  @param configDir Directory to check
- *  @param outputFileNameFromCfg Base output filename to look for
- *  @return True if the directory contains data files, false otherwise */
-bool isDataDirectory(const std::filesystem::path& configDir, const std::string& outputFileNameFromCfg)
-{
-    namespace fs = std::filesystem;
-
-    for (const auto& entry : fs::directory_iterator(configDir))
-    {
-        if (! entry.is_regular_file())
-            continue;
-
-        std::string filename = entry.path().filename().string();
-
-        // Check if file name starts with the output file name pattern
-        if (filename.find(outputFileNameFromCfg) != 0)
-            continue;
-
-        // Check if it has a known data file extension
-        std::string ext = entry.path().extension().string();
-        if (ext == ".bin" || ext == ".txt")
-            return true;
-    }
-
-    return false;
-}
-
-/** @brief Prepares the output file path for saving visualization data
- *  @param configFile Path to the configuration file
- *  @param outputFileNameFromCfg Output filename from configuration
- *  @return Full path to the output file */
-std::string prepareOutputFileName(const std::string& configFile, const std::string& outputFileNameFromCfg)
-{
-    namespace fs = std::filesystem;
-
-    // Step 1: determine output directory
-    fs::path configPath(configFile);
-    fs::path configDir = configPath.parent_path();
-
-    // Step 2: check if we are already in a data directory
-    const bool isInDataDirectory = isDataDirectory(configDir, outputFileNameFromCfg);
-
-    // Step 3: build full output file path
-    fs::path outputDir = isInDataDirectory ? configDir : (configDir / std::string(DirectoryConstants::OUTPUT_DIRECTORY));
-    fs::create_directories(outputDir); // ensure that directory exists
-
-    // Step 4: build and return the final output file path
-    return (outputDir / outputFileNameFromCfg).string();
-}
 
 vtkColor3d toVtkColor(QColor color)
 {
@@ -439,6 +392,7 @@ void SceneWidget::loadAndUpdateVisualizationForCurrentStep()
         // Resize lines vector to match expected number of lines
         lines.resize(settingParameter->numberOfLines);
 
+        const auto readStart = std::chrono::steady_clock::now();
         {
             // Create a performance session for step loading (latency measurement)
             PerformanceSession perfSession("Step Loading",
@@ -452,9 +406,14 @@ void SceneWidget::loadAndUpdateVisualizationForCurrentStep()
             // Read stage state from files for the current step
             sceneWidgetVisualizerProxy->readStageStateFromFilesForStep(settingParameter.get(), &lines[0]);
         } // Session destructor prints metrics here
+        const auto readEnd = std::chrono::steady_clock::now();
 
         // Refresh VTK visualization with optional 3D substate support
         refreshVisualizationWithOptional3DSubstate();
+
+        const auto refreshEnd = std::chrono::steady_clock::now();
+        lastStepReadMs = std::chrono::duration<double, std::milli>(readEnd - readStart).count();
+        lastStepRefreshMs = std::chrono::duration<double, std::milli>(refreshEnd - readEnd).count();
 
         // Update load balancing lines if we have any
         sceneWidgetVisualizerProxy->getVisualizer().refreshBuildLoadBalanceLine(lines,
@@ -465,6 +424,7 @@ void SceneWidget::loadAndUpdateVisualizationForCurrentStep()
 
     // Update step number display
     sceneWidgetVisualizerProxy->getVisualizer().buildStepLine(settingParameter->step, singleLineTextStep);
+    updateTimeText();
 }
 
 void SceneWidget::prepareStageWithCurrentNodeConfiguration()
@@ -480,6 +440,13 @@ void SceneWidget::drawVisualizationWithOptional3DSubstate()
     {
         renderer->RemoveActor(gridActor);
     }
+    if (gridActor)
+    {
+        // The actor is shared by all drawing modes: drop what the Texture rendering mode put on it,
+        // otherwise the texture would be painted over the 3D surfaces too.
+        gridActor->SetTexture(nullptr);
+        gridActor->GetProperty()->LightingOn();
+    }
     if (backgroundActor && renderer)
     {
         renderer->RemoveActor(backgroundActor);
@@ -489,7 +456,8 @@ void SceneWidget::drawVisualizationWithOptional3DSubstate()
         renderer->RemoveActor(gridLinesOnSurfaceActor);
     }
 
-    if (isNative3DModel())
+    // The XY plane of a native 3D model drawn as a height surface goes the way of a 2D model with "3D altitude" (issue #171)
+    if (isNative3DModel() && !isHeightSurfaceDisplayed())
     {
         const bool sliceView = isNative3DSliceView();
         if (flatSceneBackgroundVisible && !sliceView)
@@ -501,12 +469,15 @@ void SceneWidget::drawVisualizationWithOptional3DSubstate()
         }
 
         const auto colorSubstateInfos = getColorSubstateInfos();
+        // The substates checked with "Show in 3D volume" (only the volume uses them, not a cross-section)
+        sceneWidgetVisualizerProxy->setNative3DVolumeSubstates(sliceView ? std::vector<const SubstateInfo*>{}
+                                                                         : getNative3DVolumeSubstateInfos());
         sceneWidgetVisualizerProxy->drawWithVTK(settingParameter->numberOfRowsY,
                                                 settingParameter->numberOfColumnX,
                                                 renderer,
                                                 gridActor,
                                                 colorSubstateInfos,
-                                                useCellRendering);
+                                                gridRenderingMode);
 
         if (!sliceView)
         {
@@ -531,7 +502,7 @@ void SceneWidget::drawVisualizationWithOptional3DSubstate()
     
     // Check if we should use 3D substate visualization
     const auto heightSubstateInfosTopToBottom = get3DSubstateInfosTopToBottom();
-    if (settingParameter->numberOfSlicesZ <= 1 &&
+    if ((settingParameter->numberOfSlicesZ <= 1 || isNative3DXYSliceView()) &&
         !heightSubstateInfosTopToBottom.empty())
     {
         auto heightSubstateInfosBottomToTop = heightSubstateInfosTopToBottom;
@@ -625,8 +596,14 @@ void SceneWidget::drawVisualizationWithOptional3DSubstate()
             actorBuildLine->SetVisibility(false); // Always hide 2D lines in 3D mode
         }
 
-        // Draw 3D grid lines on surface with proper visibility
-        if (stackedSubstates)
+        // Draw 3D grid lines on surface with proper visibility.
+        // The node lines describe the whole volume, so a plane of a native 3D model has none (see applyGridLinesSettings()).
+        if (isNative3DModel())
+        {
+            if (gridLinesOnSurfaceActor)
+                gridLinesOnSurfaceActor->SetVisibility(false);
+        }
+        else if (stackedSubstates)
         {
             sceneWidgetVisualizerProxy->drawGridLinesOn3DSubstateStack(settingParameter->numberOfRowsY,
                                                                        settingParameter->numberOfColumnX,
@@ -649,7 +626,7 @@ void SceneWidget::drawVisualizationWithOptional3DSubstate()
         }
 
         // Apply visibility setting to 3D grid lines
-        if (gridLinesOnSurfaceActor)
+        if (gridLinesOnSurfaceActor && !isNative3DModel())
         {
             gridLinesOnSurfaceActor->SetVisibility(gridLinesVisible);
         }
@@ -660,7 +637,7 @@ void SceneWidget::drawVisualizationWithOptional3DSubstate()
 
     // Fallback to regular 2D visualization
     const auto colorSubstateInfos = getColorSubstateInfos();
-    sceneWidgetVisualizerProxy->drawWithVTK(settingParameter->numberOfRowsY, settingParameter->numberOfColumnX, renderer, gridActor, colorSubstateInfos, useCellRendering);
+    sceneWidgetVisualizerProxy->drawWithVTK(settingParameter->numberOfRowsY, settingParameter->numberOfColumnX, renderer, gridActor, colorSubstateInfos, gridRenderingMode);
     updateCameraPivotFromBounds();
 }
 
@@ -680,10 +657,30 @@ std::vector<const SubstateInfo*> SceneWidget::getColorSubstateInfos()
     return colorSubstateInfos;
 }
 
+std::vector<const SubstateInfo*> SceneWidget::getNative3DVolumeSubstateInfos() const
+{
+    std::vector<const SubstateInfo*> layers;
+    if (!settingParameter || !isNative3DModel())
+        return layers;
+
+    for (const auto& fieldName : activeSubstatesFor3D)
+    {
+        const auto it = settingParameter->substateInfo.find(fieldName);
+        if (it == settingParameter->substateInfo.end())
+            continue;
+
+        const auto& info = it->second;
+        if (!std::isnan(info.minValue) && !std::isnan(info.maxValue) && info.minValue < info.maxValue)
+            layers.push_back(&info);
+    }
+    return layers;
+}
+
 std::vector<const SubstateInfo*> SceneWidget::get3DSubstateInfosTopToBottom() const
 {
     std::vector<const SubstateInfo*> heightSubstateInfos;
-    if (!settingParameter || isNative3DModel())
+    // A native 3D model draws its checked substates in the volume; only its XY plane uses them as the height
+    if (!settingParameter || (isNative3DModel() && !isNative3DXYSliceView()))
         return heightSubstateInfos;
 
     for (const auto& fieldName : activeSubstatesFor3D)
@@ -731,6 +728,14 @@ std::string SceneWidget::active3DSubstateStackLabel() const
 
 void SceneWidget::refreshVisualizationWithOptional3DSubstate()
 {
+    if (!gridActor || !gridActor->GetMapper())
+    {
+        // The scene has not been drawn since it was cleared (e.g. the step was changed while
+        // loading a configuration): draw it from the data that has just been read.
+        drawVisualizationWithOptional3DSubstate();
+        return;
+    }
+
     if (isNative3DModel())
     {
         if (isNative3DSliceView())
@@ -751,6 +756,7 @@ void SceneWidget::refreshVisualizationWithOptional3DSubstate()
         }
 
         const auto colorSubstateInfos = getColorSubstateInfos();
+        sceneWidgetVisualizerProxy->setNative3DVolumeSubstates(getNative3DVolumeSubstateInfos());
         sceneWidgetVisualizerProxy->refreshWindowsVTK(settingParameter->numberOfRowsY,
                                                       settingParameter->numberOfColumnX,
                                                       gridActor,
@@ -869,13 +875,7 @@ void SceneWidget::setupSettingParameters(const std::string& configFilename, Step
 {
     readSettingsFromConfigFile(configFilename);
 
-    // Each node has two XY boundary lines. Final edges are tracked for every Z node layer.
-    const auto totalNodes =
-        settingParameter->nNodeX * settingParameter->nNodeY * settingParameter->nNodeZ;
-    settingParameter->numberOfLines =
-        2 * totalNodes +
-        settingParameter->nNodeX * settingParameter->nNodeZ +
-        settingParameter->nNodeY * settingParameter->nNodeZ;
+    settingParameter->numberOfLines = SimulationHeader::numberOfBoundaryLines(*settingParameter);
     settingParameter->step = stepNumber;
     settingParameter->changed = false;
 
@@ -907,59 +907,13 @@ void SceneWidget::refreshGridColorFromSettings()
 
 void SceneWidget::readSettingsFromConfigFile(const std::string& filename)
 {
-    Config config(filename);
+    SimulationHeader::readSettingParameter(filename, *settingParameter);
 
-    {
-        ConfigCategory* generalContext = config.getConfigCategory(ConfigConstants::CATEGORY_GENERAL);
-        const std::string outputFileNameFromCfg = generalContext->getConfigParameter(ConfigConstants::PARAM_OUTPUT_FILE_NAME)->getValue<std::string>();
-        settingParameter->outputFileName = prepareOutputFileName(filename, outputFileNameFromCfg);
-        settingParameter->numberOfColumnX = generalContext->getConfigParameter(ConfigConstants::PARAM_NUMBER_OF_COLUMNS)->getValue<int>();
-        settingParameter->numberOfRowsY = generalContext->getConfigParameter(ConfigConstants::PARAM_NUMBER_OF_ROWS)->getValue<int>();
-        
-        // Read number_of_slices for 3D models (defaults to 1 for 2D models)
-        auto slicesParam = generalContext->getConfigParameter(ConfigConstants::PARAM_NUMBER_OF_SLICES);
-        settingParameter->numberOfSlicesZ = slicesParam ? slicesParam->getValue<int>() : 1;
-        
-        settingParameter->nsteps = generalContext->getConfigParameter(ConfigConstants::PARAM_NUMBER_STEPS)->getValue<int>();
-        emit totalNumberOfStepsReadFromConfigFile(settingParameter->nsteps);
-    }
+    // Output directory has to exist (it is created next to the header if the data lies there for the first time)
+    std::filesystem::create_directories(std::filesystem::path(settingParameter->outputFileName).parent_path());
 
-    {
-        ConfigCategory* execContext = config.getConfigCategory(ConfigConstants::CATEGORY_DISTRIBUTED);
-        settingParameter->nNodeX = execContext->getConfigParameter(ConfigConstants::PARAM_NUMBER_NODE_X)->getValue<int>();
-        settingParameter->nNodeY = execContext->getConfigParameter(ConfigConstants::PARAM_NUMBER_NODE_Y)->getValue<int>();
-        
-        // Read number_node_z for 3D models (defaults to 1 for 2D models)
-        auto nodeZParam = execContext->getConfigParameter(ConfigConstants::PARAM_NUMBER_NODE_Z);
-        settingParameter->nNodeZ = nodeZParam ? nodeZParam->getValue<int>() : 1;
-        
-        /// Notice: there are much more params, which are not used: e.g. border_size_x, border_size_y, border_size_z
-    }
-
-    {
-        ConfigCategory* visualizationContext = config.getConfigCategory(ConfigConstants::CATEGORY_VISUALIZATION);
-        if (visualizationContext)
-        {
-            // Read visualization mode (text or binary)
-            auto modeParam = visualizationContext->getConfigParameter(ConfigConstants::PARAM_MODE);
-            settingParameter->readMode = modeParam ? modeParam->getValue<std::string>() : ConfigConstants::DEFAULT_MODE;
-
-            // Read substates
-            auto substatesParam = visualizationContext->getConfigParameter(ConfigConstants::PARAM_SUBSTATES);
-            settingParameter->substates = substatesParam ? substatesParam->getValue<std::string>() : ConfigConstants::DEFAULT_SUBSTATES;
-
-            // Read reduction operations
-            auto reductionParam = visualizationContext->getConfigParameter(ConfigConstants::PARAM_REDUCTION);
-            settingParameter->reduction = reductionParam ? reductionParam->getValue<std::string>() : ConfigConstants::DEFAULT_REDUCTION;
-        }
-        else
-        {
-            // Default values if ConfigConstants::CATEGORY_VISUALIZATION) section is not present
-            settingParameter->readMode = ConfigConstants::DEFAULT_MODE;
-            settingParameter->substates = ConfigConstants::DEFAULT_SUBSTATES;
-            settingParameter->reduction = ConfigConstants::DEFAULT_REDUCTION;
-        }
-    }
+    loadStepTimeMap();
+    emit totalNumberOfStepsReadFromConfigFile(settingParameter->nsteps);
 }
 
 void SceneWidget::setupVtkScene()
@@ -991,28 +945,35 @@ void SceneWidget::setupVtkScene()
 
 void SceneWidget::setupAxesWidget()
 {
-    // Configure axes actor
-    axesActor->SetShaftTypeToCylinder();
-    axesActor->SetXAxisLabelText("X");
-    axesActor->SetYAxisLabelText("Y");
-    axesActor->SetZAxisLabelText("Z");
-    axesActor->SetTotalLength(1.0, 1.0, 1.0);
-    axesActor->SetCylinderRadius(0.02);
-    axesActor->SetConeRadius(0.05);
-    axesActor->SetSphereRadius(0.03);
+    // Interactive gizmo (VTK's vtkCameraOrientationWidget, see the "CurvaturesAdjustEdges" example):
+    // drag it to rotate the scene, click the end of an axis to look along that axis.
+    // The widget adds its own overlay renderer to the render window, so it is attached only once.
+    cameraOrientationWidget->SetParentRenderer(renderer);
+    cameraOrientationWidget->SetAnimate(true);
 
-    // Make labels more readable
-    axesActor->GetXAxisCaptionActor2D()->GetCaptionTextProperty()->SetFontSize(20);
-    axesActor->GetYAxisCaptionActor2D()->GetCaptionTextProperty()->SetFontSize(20);
-    axesActor->GetZAxisCaptionActor2D()->GetCaptionTextProperty()->SetFontSize(20);
+    cameraOrientationWidget->CreateDefaultRepresentation();
+    if (auto* representation = vtkCameraOrientationRepresentation::SafeDownCast(cameraOrientationWidget->GetRepresentation()))
+    {
+        representation->AnchorToLowerLeft(); // the same corner as the former passive axes marker
+        representation->SetPadding(10, 10);
+        representation->SetSize(140, 140);
+    }
 
-    // Configure orientation marker widget
-    axesWidget->SetOrientationMarker(axesActor);
-    axesWidget->SetViewport(0.0, 0.0, 0.2, 0.2); // Bottom-left corner, 20% size
-    axesWidget->SetInteractor(interactor());
-    // Note: InteractiveOff() is not called here to avoid VTK warning
-    // The widget is non-interactive by default when disabled
-    axesWidget->SetEnabled(false); // Hidden by default (2D mode)
+    // The widget turns the camera around its focal point. These observers move the camera so that the
+    // rotation orbits the scene centre (like mouse rotation) and publish the angles for the sliders.
+    if (! orientationWidgetObserversAdded)
+    {
+        vtkNew<vtkCallbackCommand> callback;
+        callback->SetCallback(SceneWidget::cameraOrientationWidgetCallback);
+        callback->SetClientData(this);
+        cameraOrientationWidget->AddObserver(vtkCommand::StartInteractionEvent, callback);
+        cameraOrientationWidget->AddObserver(vtkCommand::InteractionEvent, callback);
+        cameraOrientationWidget->AddObserver(vtkCommand::EndInteractionEvent, callback);
+        orientationWidgetObserversAdded = true;
+    }
+
+    // Shown only in 3D mode (see setAxesWidgetVisible()); the view starts in 2D
+    cameraOrientationWidget->SetEnabled(currentViewMode == ViewMode::Mode3D);
 }
 
 void SceneWidget::setup2DRulerAxes()
@@ -1225,28 +1186,85 @@ void SceneWidget::cameraCallbackFunction(vtkObject* caller, long unsigned int ev
     Q_UNUSED(eventId);
     Q_UNUSED(callData);
 
-    auto* self = static_cast<SceneWidget*>(clientData);
-    if (! self)
+    if (auto* self = static_cast<SceneWidget*>(clientData))
+        self->publishCameraOrientation();
+}
+
+void SceneWidget::publishCameraOrientation()
+{
+    // Synchronize only in 3D mode; 2D interaction has no rotation controls.
+    if (currentViewMode != ViewMode::Mode3D || ! renderer)
         return;
 
-    // Synchronize only in 3D mode; 2D interaction has no rotation controls.
-    if (self->currentViewMode == ViewMode::Mode3D && self->renderer)
+    vtkCamera* camera = renderer->GetActiveCamera();
+    if (! camera)
+        return;
+
+    const CameraEulerAngles angles = cameraEulerFromVtk(*camera);
+
+    // cameraPivot is not updated here: it stays the scene centre, because zoom and
+    // pan move the focal point.
+    // Store the actual VTK orientation. The Qt side blocks slider signals
+    // while displaying these values, so this cannot feed back into VTK.
+    cameraRoll = angles.roll;
+    cameraPitch = angles.pitch;
+    cameraYaw = angles.yaw;
+
+    emit cameraOrientationChanged(angles.roll, angles.pitch, angles.yaw);
+}
+
+void SceneWidget::cameraOrientationWidgetCallback(vtkObject* caller, long unsigned int eventId, void* clientData, void* callData)
+{
+    Q_UNUSED(caller);
+    Q_UNUSED(callData);
+
+    auto* self = static_cast<SceneWidget*>(clientData);
+    if (! self || self->currentViewMode != ViewMode::Mode3D || ! self->renderer)
+        return;
+
+    vtkCamera* camera = self->renderer->GetActiveCamera();
+    if (! camera)
+        return;
+
+    if (eventId == vtkCommand::StartInteractionEvent)
     {
-        vtkCamera* camera = self->renderer->GetActiveCamera();
-        if (camera)
+        // Same notification as for a mouse rotation: the main window pauses playback meanwhile
+        self->orientationWidgetPose = VtkCameraPose::read(*camera);
+        emit self->cameraInteractionStarted();
+        return;
+    }
+
+    if (eventId == vtkCommand::InteractionEvent && self->orientationWidgetPose)
+    {
+        // One drag step: the widget rotated the camera around the focal point. Repeat the same rotation
+        // around the scene centre. (The jump to an axis on a click needs no correction: the widget
+        // re-centres the camera on the scene afterwards.)
+        const CameraPivotMath::CameraPose& before = *self->orientationWidgetPose;
+        const CameraPivotMath::CameraPose after = VtkCameraPose::read(*camera);
+        const auto frameBefore = CameraPivotMath::cameraFrameOf(before);
+        const auto frameAfter = CameraPivotMath::cameraFrameOf(after);
+        if (frameBefore && frameAfter)
         {
-            const CameraEulerAngles angles = cameraEulerFromVtk(*camera);
-
-            // cameraPivot is not updated here: it stays the scene centre, because zoom and
-            // pan move the focal point.
-            // Store the actual VTK orientation. The Qt side blocks slider signals
-            // while displaying these values, so this cannot feed back into VTK.
-            self->cameraRoll = angles.roll;
-            self->cameraPitch = angles.pitch;
-            self->cameraYaw = angles.yaw;
-
-            emit self->cameraOrientationChanged(angles.roll, angles.pitch, angles.yaw);
+            const CameraPivotMath::Mat3 rotation = CameraPivotMath::rotationBetween(*frameBefore, *frameAfter);
+            const CameraPivotMath::Vec3 correction =
+                CameraPivotMath::pivotCompensation(rotation, before.focalPoint, self->cameraPivot);
+            if (CameraPivotMath::length(correction) > 1e-9)
+            {
+                VtkCameraPose::write(*camera, CameraPivotMath::compensatePivot(after, rotation, before.focalPoint, self->cameraPivot));
+                self->renderer->ResetCameraClippingRange();
+                self->renderWindow()->Render();
+            }
         }
+        self->orientationWidgetPose = VtkCameraPose::read(*camera);
+    }
+
+    // Move the Roll/Pitch/Yaw sliders together with the gizmo (during the drag and after a click on an axis)
+    self->publishCameraOrientation();
+
+    if (eventId == vtkCommand::EndInteractionEvent)
+    {
+        self->orientationWidgetPose.reset();
+        emit self->cameraInteractionFinished();
     }
 }
 
@@ -1277,6 +1295,17 @@ void SceneWidget::mouseCallbackFunction(vtkObject* caller, long unsigned int eve
 
     self->m_lastMousePickedGrid = false;
     self->m_lastMouseOnBasePlane = false;
+    self->m_lastVolumeCell.reset();
+
+    // 2b) The complete volume of a native 3D model is not a polygonal actor: its cells are found with the view ray
+    if (self->isNative3DVolumeDisplayed())
+    {
+        // While a button is held the user rotates or zooms the volume: no tooltip, no picking
+        if (QApplication::mouseButtons() == Qt::NoButton)
+            self->m_lastVolumeCell = self->pickVolumeCell(vtkX, vtkY);
+        self->updateVolumeToolTip(lastMousePos);
+        return;
+    }
 
     // 3) Use a picker restricted to the data grid actor. Picking any visible prop
     // would also hit ruler axes or load-balancing helper lines, which can make a
@@ -1343,7 +1372,6 @@ void SceneWidget::renderVtkScene()
                                                                      settingParameter->outputFileName);
 
     const auto availableSteps = sceneWidgetVisualizerProxy->availableSteps();
-    emit availableStepsReadFromConfigFile(availableSteps);
 
     {
         // Create a performance session for initial data loading
@@ -1370,10 +1398,20 @@ void SceneWidget::renderVtkScene()
     // Apply grid lines visibility and semi-transparency settings
     applyGridLinesSettings();
 
-    sceneWidgetVisualizerProxy->getVisualizer().buildStepText(settingParameter->step,
-                                                              settingParameter->font_size,
-                                                              singleLineTextStep,
-                                                              renderer);
+    {
+        auto& visualizer = sceneWidgetVisualizerProxy->getVisualizer();
+        auto stepActor = visualizer.buildStepText(settingParameter->step,
+                                                  settingParameter->font_size,
+                                                  singleLineTextStep,
+                                                  renderer);
+        stepTextActor = stepActor.GetPointer();
+
+        if (timeTextActor)
+            renderer->RemoveViewProp(timeTextActor); // do not stack actors when the scene is rendered again
+        auto timeActor = visualizer.buildTimeText(settingParameter->font_size, singleLineTextTime, stepTextActor, renderer);
+        timeTextActor = timeActor.GetPointer();
+        updateTimeText();
+    }
 
     updateCameraPivotFromBounds();
     // Reset camera to fit the new scene properly
@@ -1386,6 +1424,10 @@ void SceneWidget::renderVtkScene()
         rulerAxisX->SetVisibility(true);
         rulerAxisY->SetVisibility(true);
     }
+
+    // Announce the steps only now: the slot may change the current step and refresh the scene,
+    // which requires that the scene is already drawn.
+    emit availableStepsReadFromConfigFile(availableSteps);
 
     // Render
     renderWindow()->Render();
@@ -1625,16 +1667,21 @@ QString SceneWidget::cellValueAtThisPositionAsText() const
     if (! convertWorldToGridCoordinates(m_lastWorldPos.data(), row, col))
         return {};
 
+    return cellValuesAsText([this, row, col](const char* field)
+                            { return sceneWidgetVisualizerProxy->getCellStringEncoding(row, col, field); });
+}
+
+QString SceneWidget::cellValuesAsText(const std::function<std::string(const char*)>& valueOf) const
+{
+    if (!settingParameter)
+        return {};
+
     QString tooltipText;
     // Get default cell value
-    std::string cellValue = sceneWidgetVisualizerProxy->getCellStringEncoding(row, col);
+    std::string cellValue = valueOf(nullptr);
     if (! cellValue.empty())
     {
-        // "[1008.000000,0.000000]" -> "[1008, 0]". A list cannot be split reliably when the decimal
-        // separator is ',' (it is also the list separator), so only do it for '.'.
-        const bool decimalPointIsDot = *std::localeconv()->decimal_point == '.';
-        const std::string shownCellValue = decimalPointIsDot ? NumberFormatting::withoutZeroFractionsInList(cellValue)
-                                                              : cellValue;
+        const std::string shownCellValue = NumberFormatting::withoutZeroFractionsInListIfNeeded(cellValue);
         tooltipText += QString("\nCell Value: %1").arg(QString::fromStdString(shownCellValue));
     }
 
@@ -1645,7 +1692,7 @@ QString SceneWidget::cellValueAtThisPositionAsText() const
         tooltipText += "\nSubstates:";
         for (const auto& field : substateFields)
         {
-            std::string fieldValue = sceneWidgetVisualizerProxy->getCellStringEncoding(row, col, field.c_str());
+            std::string fieldValue = valueOf(field.c_str());
             if (!fieldValue.empty())
             {
                 // The model prints e.g. "1008.000000"; show "1008" when there is nothing after the separator
@@ -1655,6 +1702,47 @@ QString SceneWidget::cellValueAtThisPositionAsText() const
         }
     }
     return tooltipText;
+}
+
+bool SceneWidget::isNative3DVolumeDisplayed() const
+{
+    return sceneWidgetVisualizerProxy && isNative3DModel() && ! isNative3DSliceView();
+}
+
+std::optional<GridCellIndex> SceneWidget::pickVolumeCell(int vtkX, int vtkY) const
+{
+    if (! renderer || ! isNative3DVolumeDisplayed())
+        return std::nullopt;
+
+    // The view ray under the cursor: from the near to the far clipping plane
+    GridWorldMapping::Point3D onNearPlane;
+    GridWorldMapping::Point3D onFarPlane;
+    if (! unprojectDisplayPoint(renderer, vtkX, vtkY, 0.0, onNearPlane)
+        || ! unprojectDisplayPoint(renderer, vtkX, vtkY, 1.0, onFarPlane))
+    {
+        return std::nullopt;
+    }
+
+    return sceneWidgetVisualizerProxy->pickNative3DVolumeCell({onNearPlane.x, onNearPlane.y, onNearPlane.z},
+                                                              {onFarPlane.x, onFarPlane.y, onFarPlane.z});
+}
+
+void SceneWidget::updateVolumeToolTip(const QPoint& lastMousePos)
+{
+    if (! toolTipEnabled || ! renderer || ! renderWindow())
+        return;
+
+    if (! m_lastVolumeCell || ! sceneWidgetVisualizerProxy)
+    {
+        QToolTip::hideText();
+        return;
+    }
+
+    const GridCellIndex cell = *m_lastVolumeCell;
+    QString tooltipText = QString("Cell Coordinates: (X=%1, Y=%2, Z=%3)").arg(cell.column).arg(cell.row).arg(cell.layer);
+    tooltipText += cellValuesAsText([this, &cell](const char* field)
+                                    { return sceneWidgetVisualizerProxy->getVolumeCellStringEncoding(cell, field); });
+    QToolTip::showText(mapToGlobal(lastMousePos), tooltipText, this, QRect(lastMousePos, QSize(1, 1)), 0);
 }
 
 void SceneWidget::selectedStepParameter(StepIndex stepNumber)
@@ -1711,6 +1799,8 @@ void SceneWidget::switchModel(const std::string& modelName)
     // Create new visualizer with the selected model
     sceneWidgetVisualizerProxy = SceneWidgetVisualizerFactory::create(modelName);
     currentModelName = modelName;
+    if (m_substatesDockWidget)
+        m_substatesDockWidget->setVisualizer(sceneWidgetVisualizerProxy.get()); // the old one is gone
 
     // Reinitialize the matrix with current dimensions
     sceneWidgetVisualizerProxy->initMatrix(settingParameter->numberOfColumnX, settingParameter->numberOfRowsY);
@@ -1759,12 +1849,24 @@ void SceneWidget::clearScene()
 
     // Reset setting parameters to avoid stale data
     settingParameter = std::make_unique<SettingParameter>();
+    stepTimeMap = StepTimeMap{};
+    stepTextActor = nullptr; // the actors were removed from the renderer together with all view props
+    timeTextActor = nullptr;
 
     // Reset VTK actors
     gridActor = vtkSmartPointer<vtkActor>::New();
     backgroundActor = vtkSmartPointer<vtkActor>::New();
     actorBuildLine = vtkSmartPointer<vtkActor2D>::New();
     gridLinesOnSurfaceActor = vtkSmartPointer<vtkActor>::New();
+}
+
+void SceneWidget::releaseVisualizer()
+{
+    clearScene();
+    sceneWidgetVisualizerProxy = std::make_unique<NullSceneWidgetVisualizer>();
+    currentModelName.clear();
+    if (m_substatesDockWidget)
+        m_substatesDockWidget->setVisualizer(sceneWidgetVisualizerProxy.get());
 }
 
 void SceneWidget::loadNewConfiguration(const std::string& configFileName, int stepNumber)
@@ -1803,6 +1905,59 @@ void SceneWidget::refreshBackgroundColorFromSettings()
     triggerRenderUpdate();
 }
 
+void SceneWidget::loadStepTimeMap()
+{
+    stepTimeMap = StepTimeMap(StepTimeMap::pathForOutput(settingParameter->outputFileName));
+
+    if (! stepTimeMap.errorMessage().empty())
+    {
+        std::cerr << stepTimeMap.errorMessage() << std::endl;
+        emit stepTimeFileInvalid(QString::fromStdString(stepTimeMap.errorMessage()));
+    }
+    else if (stepTimeMap.isAvailable())
+    {
+        std::cout << "Loaded simulated time for " << stepTimeMap.size() << " steps from "
+                  << stepTimeMap.filePath().string() << std::endl;
+    }
+}
+
+std::string SceneWidget::timeLineForCurrentStep() const
+{
+    if (! stepTimeMap.isAvailable() || ! settingParameter)
+        return {};
+
+    const auto time = stepTimeMap.timeForStep(settingParameter->step);
+    return "Time: " + (time ? TimeFormatting::format(*time, stepTimeMap.unit(), prettyTimeFormat) : std::string("n/a"));
+}
+
+void SceneWidget::updateTimeText()
+{
+    if (! timeTextActor)
+        return;
+
+    const std::string timeLine = timeLineForCurrentStep();
+    timeTextActor->SetVisibility(! timeLine.empty());
+    singleLineTextTime->SetInput(timeLine.c_str());
+
+    // The step text takes the color from the settings on every refresh, so does the time text
+    const auto color = ColorSettings::instance().textColor();
+    singleLineTextTime->GetTextProperty()->SetColor(toVtkColor(color).GetData());
+}
+
+void SceneWidget::setPrettyTimeFormat(bool pretty)
+{
+    if (prettyTimeFormat == pretty)
+        return;
+
+    prettyTimeFormat = pretty;
+
+    if (settingParameter && stepTimeMap.isAvailable())
+    {
+        updateTimeText();
+        triggerRenderUpdate();
+    }
+}
+
 void SceneWidget::refreshStepNumberTextColorFromSettings()
 {
     const auto color = ColorSettings::instance().textColor();
@@ -1810,6 +1965,10 @@ void SceneWidget::refreshStepNumberTextColorFromSettings()
     auto realTextProp = singleLineTextStep->GetTextProperty();
     realTextProp->SetColor(toVtkColor(color).GetData());
     realTextProp->Modified();
+
+    auto timeTextProp = singleLineTextTime->GetTextProperty();
+    timeTextProp->SetColor(toVtkColor(color).GetData());
+    timeTextProp->Modified();
 
     triggerRenderUpdate();
 }
@@ -1831,7 +1990,8 @@ void SceneWidget::setViewMode2D()
     currentViewMode = ViewMode::Mode2D;
     
     // Disable 3D substate visualization when switching to 2D mode
-    if (!substateSliceEnabled)
+    // (the substates checked for a native 3D model belong to its volume and to its XY plane, they stay)
+    if (!substateSliceEnabled && !isNative3DModel())
     {
         activeSubstateFor3D.clear();
         activeSubstatesFor3D.clear();
@@ -1963,6 +2123,12 @@ bool SceneWidget::isNative3DSliceView() const
            sceneWidgetVisualizerProxy->isNative3DSliceEnabled();
 }
 
+bool SceneWidget::isNative3DXYSliceView() const
+{
+    return isNative3DSliceView() &&
+           sceneWidgetVisualizerProxy->native3DSliceAxis() == GridSliceAxis::Z;
+}
+
 bool SceneWidget::is3DSubstateSurface() const
 {
     if (!settingParameter || isNative3DModel())
@@ -1992,6 +2158,12 @@ void SceneWidget::setNative3DSlice(GridSliceAxis axis, int fixedIndex)
 
     sceneWidgetVisualizerProxy->setNative3DSlice(axis, fixedIndex);
 
+    if (isHeightSurfaceDisplayed())
+    {
+        showNative3DSliceAsHeightSurface(planeChanged);
+        return;
+    }
+
     if (planeChanged || currentViewMode != ViewMode::Mode2D)
     {
         setViewMode2D();
@@ -2005,6 +2177,47 @@ void SceneWidget::setNative3DSlice(GridSliceAxis axis, int fixedIndex)
     triggerRenderUpdate();
 }
 
+void SceneWidget::showNative3DSliceAsHeightSurface(bool resetCamera)
+{
+    const bool modeChanged = currentViewMode != ViewMode::Mode3D;
+    drawVisualizationWithOptional3DSubstate();
+
+    if (modeChanged)
+        setViewMode3D();
+
+    updateCameraPivotFromBounds();
+    if (modeChanged || resetCamera)
+    {
+        if (renderer)
+            renderer->ResetCamera();
+        applyCameraAngles();
+    }
+    triggerRenderUpdate();
+}
+
+void SceneWidget::updateNative3DSliceElevation()
+{
+    if (!isNative3DSliceView() || !sceneWidgetVisualizerProxy)
+        return;
+
+    if (isHeightSurfaceDisplayed())
+    {
+        showNative3DSliceAsHeightSurface(false);
+        return;
+    }
+
+    // No substate left to use as the height (or another plane): the flat plane seen from above
+    if (currentViewMode == ViewMode::Mode3D)
+    {
+        setViewMode2D();
+        return;
+    }
+
+    drawVisualizationWithOptional3DSubstate();
+    update2DRulerAxesBounds();
+    triggerRenderUpdate();
+}
+
 void SceneWidget::setNative3DVolumeView()
 {
     if (!isNative3DModel() || !sceneWidgetVisualizerProxy)
@@ -2015,6 +2228,38 @@ void SceneWidget::setNative3DVolumeView()
     setViewMode3D();
     updateCameraPivotFromBounds();
     applyCameraAngles();
+}
+
+void SceneWidget::setNative3DVolumeZGap(int gapPlanes)
+{
+    if (!isNative3DModel() || !sceneWidgetVisualizerProxy)
+        return;
+
+    const int gap = VolumeZSpacing::clampGap(gapPlanes);
+    if (gap == sceneWidgetVisualizerProxy->native3DVolumeZGap())
+        return;
+
+    sceneWidgetVisualizerProxy->setNative3DVolumeZGap(gap);
+
+    // A cross-section shows one plane only; the gap is used when the volume is drawn again.
+    if (isNative3DSliceView())
+        return;
+
+    drawVisualizationWithOptional3DSubstate();
+    if (renderer)
+    {
+        // The volume got taller (or shorter): refit the camera, keeping its viewing direction, otherwise
+        // the stretched volume may reach behind the camera and disappear.
+        renderer->ResetCamera();
+        renderer->ResetCameraClippingRange();
+    }
+    updateCameraPivotFromBounds();
+    triggerRenderUpdate();
+}
+
+int SceneWidget::native3DVolumeZGap() const
+{
+    return sceneWidgetVisualizerProxy ? sceneWidgetVisualizerProxy->native3DVolumeZGap() : 0;
 }
 
 void SceneWidget::setSubstate3DSlice(GridSliceAxis axis, int fixedIndex)
@@ -2065,11 +2310,9 @@ void SceneWidget::clearCrossSection()
 
 void SceneWidget::setAxesWidgetVisible(bool visible)
 {
-    if (axesWidget)
-    {
-        axesWidget->SetEnabled(visible);
-        triggerRenderUpdate();
-    }
+    // The gizmo makes sense only for a 3D camera; in 2D mode the view is a fixed top-down projection
+    cameraOrientationWidget->SetEnabled(visible);
+    triggerRenderUpdate();
 }
 
 void SceneWidget::setGridLinesVisible(bool visible)
@@ -2106,7 +2349,13 @@ void SceneWidget::setFlatSceneBackgroundVisible(bool visible)
 
 void SceneWidget::setUseCellRendering(bool useCellRenderingMode)
 {
-    useCellRendering = useCellRenderingMode;
+    setGridRenderingMode(useCellRenderingMode ? GridWorldMapping::GridRenderingMode::Cells
+                                              : GridWorldMapping::GridRenderingMode::Points);
+}
+
+void SceneWidget::setGridRenderingMode(GridWorldMapping::GridRenderingMode mode)
+{
+    gridRenderingMode = mode;
     // No need to trigger render update here - caller will call refreshVisualization
 }
 
@@ -2136,6 +2385,62 @@ void SceneWidget::setActiveSubstatesForColorring(const std::vector<std::string>&
     activeSubstatesForColorring = fieldNames;
 
     refreshVisualization();
+}
+
+GridWorldMapping::GridRenderingMode SceneWidget::effectiveGridRenderingMode() const
+{
+    if (! settingParameter)
+        return gridRenderingMode;
+    return GridWorldMapping::effectiveRenderingMode(gridRenderingMode, settingParameter->numberOfRowsY, settingParameter->numberOfColumnX);
+}
+
+Benchmark::StepTimes SceneWidget::benchmarkStep(StepIndex step)
+{
+    using Clock = std::chrono::steady_clock;
+
+    Benchmark::StepTimes times;
+    if (! settingParameter)
+        return times;
+
+    settingParameter->step = step;
+    settingParameter->changed = true;
+
+    // Reading the files, colouring the cells and updating the VTK pipeline (the same code as the user triggers)
+    sceneWidgetVisualizerProxy->getVisualizer().resetLastColoringTime();
+    loadAndUpdateVisualizationForCurrentStep();
+    const double coloringMs = sceneWidgetVisualizerProxy->getVisualizer().lastColoringTime().count();
+
+    times.readMs = lastStepReadMs;
+    times.coloringMs = std::min(coloringMs, lastStepRefreshMs);
+    times.vtkUpdateMs = lastStepRefreshMs - times.coloringMs;
+
+    // Drawing: Render() only requests the paint when the widget is not being painted, repaint() does it right now.
+    // glFinish() waits for the GPU, otherwise we would measure only how long it takes to queue the commands.
+    const auto renderStart = Clock::now();
+    renderer->Modified();
+    renderWindow()->Render();
+    repaint();
+    makeCurrent();
+    if (QOpenGLContext* glContext = context())
+        glContext->functions()->glFinish();
+    doneCurrent();
+    times.renderMs = std::chrono::duration<double, std::milli>(Clock::now() - renderStart).count();
+
+    settingParameter->changed = false;
+    return times;
+}
+
+QString SceneWidget::glRendererName()
+{
+    QString name;
+    makeCurrent();
+    if (QOpenGLContext* glContext = context())
+    {
+        if (const GLubyte* renderer = glContext->functions()->glGetString(GL_RENDERER))
+            name = QString::fromLatin1(reinterpret_cast<const char*>(renderer));
+    }
+    doneCurrent();
+    return name;
 }
 
 void SceneWidget::refreshVisualization()
@@ -2196,12 +2501,31 @@ void SceneWidget::resetCameraZoom()
 void SceneWidget::setSubstatesDockWidget(SubstatesDockWidget* dockWidget)
 {
     m_substatesDockWidget = dockWidget;
+    if (m_substatesDockWidget && sceneWidgetVisualizerProxy)
+        m_substatesDockWidget->setVisualizer(sceneWidgetVisualizerProxy.get()); // "Add substate" works before any cell is clicked
 }
 
 void SceneWidget::mousePressEvent(QMouseEvent* event)
 {
     // Call parent implementation first
     QVTKOpenGLNativeWidget::mousePressEvent(event);
+
+    // The press was taken by the axes gizmo (see cameraOrientationWidgetCallback()): it is neither a click on
+    // a cell nor a click on the background, so the substate panel stays as it is and no cell is picked
+    if (orientationWidgetPose)
+    {
+        m_volumePressPosition.reset();
+        return;
+    }
+
+    // The complete 3D volume is rotated with the left button: the cell is taken when the button is released
+    if (isNative3DVolumeDisplayed())
+    {
+        m_volumePressPosition.reset();
+        if (event->button() == Qt::LeftButton && ! (event->modifiers() & Qt::ShiftModifier))
+            m_volumePressPosition = event->pos();
+        return;
+    }
 
     // Update substate dock widget if available (for left clicks without Shift)
     if (m_substatesDockWidget && sceneWidgetVisualizerProxy && event->button() == Qt::LeftButton && !(event->modifiers() & Qt::ShiftModifier))
@@ -2220,9 +2544,48 @@ void SceneWidget::mousePressEvent(QMouseEvent* event)
         }
         else
         {
-            // Click was outside grid (on background) - hide the dock widget
-            m_substatesDockWidget->hide();
+            // Click was outside grid (on background) - hide the dock widget,
+            // unless the user opened it from the menu and wants to keep it
+            if (!m_substatesDockWidget->isKeptOpen())
+                m_substatesDockWidget->hide();
         }
+    }
+}
+
+void SceneWidget::mouseReleaseEvent(QMouseEvent* event)
+{
+    QVTKOpenGLNativeWidget::mouseReleaseEvent(event);
+
+    if (! m_volumePressPosition || event->button() != Qt::LeftButton)
+        return;
+
+    const QPoint pressPosition = *m_volumePressPosition;
+    m_volumePressPosition.reset();
+
+    if (! m_substatesDockWidget || ! sceneWidgetVisualizerProxy || ! isNative3DVolumeDisplayed())
+        return;
+
+    // A drag rotates the volume - that is not a click
+    constexpr int maxClickMovementInPixels = 4;
+    if ((event->pos() - pressPosition).manhattanLength() > maxClickMovementInPixels)
+        return;
+
+    auto* interactor = this->interactor();
+    if (! interactor)
+        return;
+    const auto cell = pickVolumeCell(interactor->GetEventPosition()[0], interactor->GetEventPosition()[1]);
+    if (cell)
+    {
+        m_lastVolumeCell = cell;
+        m_substatesDockWidget->updateVolumeCellValues(settingParameter.get(), *cell, sceneWidgetVisualizerProxy.get());
+        m_substatesDockWidget->show();
+    }
+    else
+    {
+        // Click on the background - hide the dock widget (like in the flat view),
+        // unless the user opened it from the menu and wants to keep it
+        if (!m_substatesDockWidget->isKeptOpen())
+            m_substatesDockWidget->hide();
     }
 }
 
@@ -2317,7 +2680,7 @@ bool SceneWidget::isHeightSurfaceDisplayed() const
     // height surface; cross-section (substateSliceEnabled) draws a profile instead.
     return settingParameter &&
            !substateSliceEnabled &&
-           !isNative3DModel() &&
+           (!isNative3DModel() || isNative3DXYSliceView()) &&
            !get3DSubstateInfosTopToBottom().empty();
 }
 
@@ -2325,7 +2688,7 @@ GridWorldMapping::Bounds2D SceneWidget::flatSceneBounds() const
 {
     const int rows = settingParameter->numberOfRowsY;
     const int columns = settingParameter->numberOfColumnX;
-    return useCellRendering ? GridWorldMapping::cellGridBounds(rows, columns) : GridWorldMapping::pointGridBounds(rows, columns);
+    return GridWorldMapping::flatSceneBoundsFor(gridRenderingMode, rows, columns);
 }
 
 bool SceneWidget::pickBasePlane(int displayX, int displayY, std::array<double, 3>& outWorldPos) const
@@ -2531,6 +2894,7 @@ void SceneWidget::initializeAndDraw3DSubstateVisualization()
 
     // Update step number display
     sceneWidgetVisualizerProxy->getVisualizer().buildStepLine(settingParameter->step, singleLineTextStep);
+    updateTimeText();
 
     // Trigger render update
     triggerRenderUpdate();

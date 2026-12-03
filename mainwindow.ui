@@ -297,6 +297,26 @@
         </widget>
        </item>
        <item>
+        <widget class="QLabel" name="sliceZGapLabel">
+         <property name="toolTip">
+          <string>Empty planes drawn between the Z planes of the volume, so that the lower planes (e.g. the subsurface) are not hidden by the upper ones</string>
+         </property>
+         <property name="text">
+          <string>Z spacing:</string>
+         </property>
+        </widget>
+       </item>
+       <item>
+        <widget class="QSpinBox" name="sliceZGapSpinBox">
+         <property name="toolTip">
+          <string>Empty planes drawn between the Z planes of the volume (0 = planes touch each other). Available in the Volume view of 3D models</string>
+         </property>
+         <property name="maximum">
+          <number>20</number>
+         </property>
+        </widget>
+       </item>
+       <item>
         <spacer name="sliceHorizontalSpacer">
          <property name="orientation">
           <enum>Qt::Orientation::Horizontal</enum>
@@ -679,14 +699,31 @@
           <number>5</number>
          </property>
          <item>
-          <widget class="QLabel" name="cellHeaderLabel">
-           <property name="styleSheet">
-            <string notr="true">QLabel { font-weight: bold; padding: 2px; }</string>
-           </property>
-           <property name="text">
-            <string>Cell: (x=-, y=-)</string>
-           </property>
-          </widget>
+          <layout class="QVBoxLayout" name="cellHeaderLayout">
+           <item>
+            <widget class="QLabel" name="cellHeaderLabel">
+             <property name="styleSheet">
+              <string notr="true">QLabel { font-weight: bold; padding: 2px; }</string>
+             </property>
+             <property name="text">
+              <string>Cell: (x=-, y=-)</string>
+             </property>
+            </widget>
+           </item>
+           <item>
+            <widget class="QPushButton" name="plotHistoryButton">
+             <property name="enabled">
+              <bool>false</bool>
+             </property>
+             <property name="toolTip">
+              <string>Plot the substates of the selected cell over the whole simulation</string>
+             </property>
+             <property name="text">
+              <string>Plot over time...</string>
+             </property>
+            </widget>
+           </item>
+          </layout>
          </item>
          <item>
           <widget class="QFrame" name="separator">
@@ -774,6 +811,11 @@
     <addaction name="separator"/>
     <addaction name="actionQuit"/>
    </widget>
+   <widget class="QMenu" name="menuActions">
+    <property name="title">
+     <string>&amp;Actions</string>
+    </property>
+   </widget>
    <widget class="QMenu" name="menuHelp">
     <property name="title">
      <string>Help</string>
@@ -789,10 +831,14 @@
     <property name="title">
      <string>View</string>
     </property>
+    <property name="toolTipsVisible">
+     <bool>true</bool>
+    </property>
     <addaction name="action2DMode"/>
     <addaction name="action3DMode"/>
     <addaction name="separator"/>
     <addaction name="actionCrossSectionControls"/>
+    <addaction name="actionResetView"/>
     <addaction name="separator"/>
     <addaction name="actionGridLines"/>
     <addaction name="actionLineDetection"/>
@@ -806,15 +852,29 @@
     <addaction name="actionColor_settings"/>
     <addaction name="actionCompilation_settings"/>
     <addaction name="actionPerformance_settings"/>
+    <addaction name="actionLocale_settings"/>
     <addaction name="separator"/>
-    <addaction name="actionCellRendering"/>
+    <widget class="QMenu" name="menuRendering">
+     <property name="title">
+      <string>Rendering</string>
+     </property>
+     <property name="toolTipsVisible">
+      <bool>true</bool>
+     </property>
+     <addaction name="actionRenderingPoints"/>
+     <addaction name="actionRenderingCells"/>
+     <addaction name="actionRenderingTexture"/>
+    </widget>
+    <addaction name="menuRendering"/>
     <addaction name="actionPausePlaybackOnRotation"/>
     <addaction name="actionShowToolTip"/>
+    <addaction name="actionPrettyTimeFormat"/>
    </widget>
    <addaction name="menuFile"/>
    <addaction name="menuModel"/>
    <addaction name="menuView"/>
    <addaction name="menuSettings"/>
+   <addaction name="menuActions"/>
    <addaction name="menuHelp"/>
   </widget>
   <action name="actionQuit">
@@ -939,6 +999,14 @@
     <string>Configure performance metrics collection and reporting</string>
    </property>
   </action>
+  <action name="actionLocale_settings">
+   <property name="text">
+    <string>Number Locale...</string>
+   </property>
+   <property name="toolTip">
+    <string>Choose the locale (decimal separator) in which numbers of the models are read and written</string>
+   </property>
+  </action>
   <action name="action2DMode">
    <property name="checkable">
     <bool>true</bool>
@@ -973,6 +1041,14 @@
    </property>
    <property name="toolTip">
     <string>Show controls for axis-aligned cross-sections</string>
+   </property>
+  </action>
+  <action name="actionResetView">
+   <property name="text">
+    <string>Reset View</string>
+   </property>
+   <property name="toolTip">
+    <string>Reset camera to initial position and zoom level</string>
    </property>
   </action>
   <action name="actionShow_reduction">
@@ -1042,6 +1118,20 @@
     <string>Show/hide tooltip when hovering over the VTK widget</string>
    </property>
   </action>
+  <action name="actionPrettyTimeFormat">
+   <property name="checkable">
+    <bool>true</bool>
+   </property>
+   <property name="checked">
+    <bool>true</bool>
+   </property>
+   <property name="text">
+    <string>Pretty Time Format</string>
+   </property>
+   <property name="toolTip">
+    <string>Show the simulated time as days, hours, minutes and seconds instead of plain seconds (used when the model provides a *-time.txt file)</string>
+   </property>
+  </action>
   <action name="actionSilentMode">
    <property name="checkable">
     <bool>true</bool>
@@ -1056,7 +1146,7 @@
     <string>Suppress confirmation dialogs during automation (uncheck for loud mode)</string>
    </property>
   </action>
-  <action name="actionCellRendering">
+  <action name="actionRenderingPoints">
    <property name="checkable">
     <bool>true</bool>
    </property>
@@ -1064,10 +1154,38 @@
     <bool>false</bool>
    </property>
    <property name="text">
-    <string>Cell Rendering (High Quality)</string>
+    <string>Points</string>
    </property>
    <property name="toolTip">
-    <string>Use cell-based rendering for better quality (slower for large grids). Uncheck for faster point-based rendering.</string>
+    <string>One point per cell: the colours of neighbouring cells are blended, so the picture looks blurred.</string>
+   </property>
+  </action>
+  <action name="actionRenderingCells">
+   <property name="checkable">
+    <bool>true</bool>
+   </property>
+   <property name="checked">
+    <bool>false</bool>
+   </property>
+   <property name="text">
+    <string>Cells</string>
+   </property>
+   <property name="toolTip">
+    <string>One quad per cell: sharp cells, but slower and it needs more memory for large grids.</string>
+   </property>
+  </action>
+  <action name="actionRenderingTexture">
+   <property name="checkable">
+    <bool>true</bool>
+   </property>
+   <property name="checked">
+    <bool>true</bool>
+   </property>
+   <property name="text">
+    <string>Texture</string>
+   </property>
+   <property name="toolTip">
+    <string>One pixel per cell in a texture (default): sharp cells and the fastest way to draw large grids, which needs the least memory.</string>
    </property>
   </action>
   <action name="actionPausePlaybackOnRotation">
