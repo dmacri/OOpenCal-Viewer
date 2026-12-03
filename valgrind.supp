@@ -1,0 +1,31 @@
+# Valgrind suppressions for leaks inside third-party libraries which the unit tests
+# cannot fix: they are reported by StepRangeDialogTests, the only test which creates
+# a QApplication (Qt5 offscreen platform, fontconfig, font stack and GL libraries).
+# Picked up automatically by scripts/run-valgrind-tests.sh when present.
+
+{
+   fontconfig parses its XML config through expat and leaks the parser buffers
+   fn=XML_ParseBuffer
+}
+
+{
+   The tests deliberately never destroy the QApplication (its destructor crashes under
+   valgrind during the exit handlers), so the offscreen platform integration object is
+   never freed
+   fn=QGuiApplicationPrivate::createPlatformIntegration
+}
+
+{
+   libglvnd allocates its dispatch table in the library initializer
+   fn=__glDispatchInit
+}
+
+{
+   libglvnd allocates its stub callback table in the library initializer
+   fn=__glDispatchRegisterStubCallbacks
+}
+
+{
+   ld.so keeps a mappings segment for every dlopen'ed object
+   fn=_dlfo_mappings_segment_allocate
+}
