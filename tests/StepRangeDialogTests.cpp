@@ -1,6 +1,8 @@
 /** @file StepRangeDialogTests.cpp
  *  @brief Tests of the dialog which chooses the interval of steps (the widgets are created without a screen). */
 
+#include <memory>
+
 #include <QApplication>
 #include <QAbstractSlider>
 #include <QCheckBox>
@@ -45,14 +47,6 @@ protected:
         static char* argv[] = {name, nullptr};
         if (! QApplication::instance())
             application = std::make_unique<QApplication>(argc, argv);
-    }
-
-    static void TearDownTestSuite()
-    {
-        // The QApplication is never deleted: ~QApplication() dereferences null during the exit handlers
-        // and crashes the process (seen under valgrind, Qt 5.15 offscreen). Its memory stays reachable,
-        // which valgrind does not count as a leak.
-        application.release();
     }
 
     /** @brief The widgets of the dialog in the order of creation: first spin, first slider, last spin, last slider. */
