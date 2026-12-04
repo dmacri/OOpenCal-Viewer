@@ -49,11 +49,10 @@ protected:
 
     static void TearDownTestSuite()
     {
-        // Destroy the QApplication here rather than letting the static unique_ptr run its
-        // destructor from the exit handlers: ~QApplication() dereferences null in that
-        // context and crashes the process (seen under valgrind, Qt 5.15 offscreen).
-        // Deleting it while the test suite is still running avoids that.
-        application.reset();
+        // The QApplication is never deleted: ~QApplication() dereferences null during the exit handlers
+        // and crashes the process (seen under valgrind, Qt 5.15 offscreen). Its memory stays reachable,
+        // which valgrind does not count as a leak.
+        application.release();
     }
 
     /** @brief The widgets of the dialog in the order of creation: first spin, first slider, last spin, last slider. */
