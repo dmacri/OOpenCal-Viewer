@@ -438,7 +438,7 @@ target_include_directories(SubstateRangeTests PRIVATE
 add_test(NAME SubstateRangeTests COMMAND SubstateRangeTests)
 
 # ============================================
-# Add test executable for StepRangeDialog (Qt widgets, run with the offscreen platform)
+# Add test executable for StepRangeDialog (Qt widgets, created with the "minimal" Qt platform, i.e. without a display)
 # ============================================
 add_executable(StepRangeDialogTests
     StepRangeDialogTests.cpp
@@ -459,7 +459,6 @@ target_include_directories(StepRangeDialogTests PRIVATE
 )
 
 add_test(NAME StepRangeDialogTests COMMAND StepRangeDialogTests)
-set_tests_properties(StepRangeDialogTests PROPERTIES ENVIRONMENT "QT_QPA_PLATFORM=offscreen")
 
 # ============================================
 # Add test executable for the minimum / maximum over steps computed by a real visualizer (needs VTK, no window)

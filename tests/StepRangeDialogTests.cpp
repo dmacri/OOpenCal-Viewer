@@ -35,13 +35,15 @@ std::vector<StepIndex> everyTenthStep()
     return steps;
 }
 
-/** @brief Creates the QApplication once; the offscreen platform lets the tests run without a display. */
+/** @brief Creates the QApplication once. The "minimal" Qt platform lets the tests run without a display; unlike
+ *  "offscreen" it does not leak memory inside the platform plugin, so the test is clean under valgrind without any
+ *  suppressions. The platform is chosen here, so neither ctest nor the valgrind script has to set it. */
 class StepRangeDialogTest : public ::testing::Test
 {
 protected:
     static void SetUpTestSuite()
     {
-        qputenv("QT_QPA_PLATFORM", "offscreen");
+        qputenv("QT_QPA_PLATFORM", "minimal");
         static int argc = 1;
         static char name[] = "StepRangeDialogTests";
         static char* argv[] = {name, nullptr};
@@ -63,6 +65,14 @@ protected:
         const auto spins = dialog.findChildren<QSpinBox*>();
         const auto sliders = dialog.findChildren<QSlider*>();
         return Controls{spins.at(0), sliders.at(0), spins.at(1), sliders.at(1)};
+    }
+
+    /** @brief The QApplication must be destroyed here, while the test program is still running: if it was left to
+     *  the destructor of a static, it would be destroyed after the internal statics of Qt, and its destructor would
+     *  dereference a null pointer (a crash at exit, also visible without valgrind). */
+    static void TearDownTestSuite()
+    {
+        application.reset();
     }
 
     static inline std::unique_ptr<QApplication> application;
