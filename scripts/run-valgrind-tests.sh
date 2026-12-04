@@ -4,6 +4,7 @@
 # Usage: run-valgrind-tests.sh <build-dir> <valgrind-binary> <report-file>
 #
 # Exit status is non-zero if any test fails or valgrind reports an error.
+# Tests which need Qt widgets select the display-less "minimal" platform themselves.
 # Leaks from the Qt/VTK runtime can be silenced by adding entries to valgrind.supp
 # in the repository root; the file is picked up automatically when present.
 
@@ -25,9 +26,6 @@ suppressions_args=()
 if [[ -f "$repo_root/valgrind.supp" ]]; then
     suppressions_args=(--suppressions="$repo_root/valgrind.supp")
 fi
-
-# Tests run headless (CI has no display).
-export QT_QPA_PLATFORM=offscreen
 
 mapfile -t tests < <(find "$build_dir" -type f -executable -name '*Tests' | sort)
 
