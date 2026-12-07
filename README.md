@@ -3,6 +3,7 @@
 ![Static Analysis: flawfinder](https://github.com/dmacri/OOpenCal-Viewer/actions/workflows/static-analysis-flawfinder.yml/badge.svg)
 ![Static Analysis: clang-tidy](https://github.com/dmacri/OOpenCal-Viewer/actions/workflows/static-analysis-clang-tidy.yml/badge.svg)
 ![Dynamic Analysis of tests: valgrind](https://github.com/dmacri/OOpenCal-Viewer/actions/workflows/static-analysis-valgrind.yml/badge.svg)
+[![OpenSSF Scorecard](https://api.scorecard.dev/projects/github.com/dmacri/OOpenCal-Viewer/badge)](https://scorecard.dev/viewer/?uri=github.com/dmacri/OOpenCal-Viewer)
 
 # OOpenCal-Viewer
 
